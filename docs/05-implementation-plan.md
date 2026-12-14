@@ -69,3 +69,18 @@
 1. Record final kernel version, rootfs build parameters, acceptance test results, and restore notes in `CONTINUATION.md` and `docs/`.
 2. Sync durable project knowledge and dev calendar to the central knowledge repository.
 3. Verify `sb` has zero leftover build files/chroots and `TabS8_Linux` git working tree is clean.
+
+---
+
+## Execution Status & Post-Boot Verification Summary
+
+- **Phase 0 (Backup):** Complete (`scripts/backup_device.py`, Tiers 1–3, `33` files verified byte-for-byte & SHA-256 on external storage; stock `WCNSS_qcom_wlan_nv.bin` extracted).
+- **Phase 2 (Remote Hardening & Cleanup):** Executed on ARM64 remote build host (`sup`, because `sb` was overloaded; both hosts cleaned up afterward). Prepared `lk2nd v23.1` (`clean512k`) + `postmarketOS v26.06` Phosh (`20261211-1042-nura-v26.06-phosh-samsung-gt58`, `6.12.1-msm8916` `aarch64`, `systemd`), verified `e2fsck -fn` and sparse round-trip SHA-256.
+- **Phases 3–4 (Flash & Boot):** Flashed via TWRP `3.5.2` using `scripts/flash_from_twrp.py` with `dd` rehearsal and read-back verification (`recovery` untouched). Booted cleanly into Phosh Wayland.
+- **Phase 5 (Post-Boot Tuning & Verification):**
+  - Expanded `/` online via `resize2fs /dev/loop0p2` (`2.2G` → `10.4G`, `8.0G` free).
+  - Disabled GNOME auto-suspend, masked `sleep-inhibitor.service` (`0` failed systemd units), disabled Wi-Fi power-save (`wifi.powersave = 2`).
+  - Verified PulseAudio 17.0 audio sinks + persistent `65%` speaker cap (`tabs8-audio-cap.service`) and Freedreno `FD307` (`Mesa 26.1.6`) hardware OpenGL ES 3.0.
+  - Deployed `tabs8-buttons` (native `XF86HomePage` Overview + hwdb `f13`/`f14` capacitive remap + non-grab `/dev/uinput` daemon + CLI + `Hardware Buttons` app).
+  - Captured live `768×1024` Wayland screenshot and verified settings survive reboot cleanly (`mainline reboot recovery` does not auto-enter ADB TWRP on `T355Y` `aboot`; use `Vol+ + Home + Power` when physical TWRP is needed).
+- **Phase 6 (Docs & Sync):** Added [`docs/guide.md`](guide.md), updated `README.md` / `CONTINUATION.md`, and synced project knowledge.

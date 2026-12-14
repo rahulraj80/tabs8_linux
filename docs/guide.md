@@ -1,0 +1,112 @@
+# TabS8_Linux Field Guide (`SM-T355Y` / `samsung-gt58`)
+
+Mainline Linux `6.12.1-msm8916` (`aarch64`) + postmarketOS `v26.06` (Phosh Wayland) guide for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y`, `gt58lte-aus`)**.
+
+---
+
+## Tier 1 — 30-Second Pitch
+
+`TabS8_Linux` converts the `SM-T355Y` from an aging 32-bit Android build into an actively maintained **64-bit mainline Linux (`aarch64`, kernel `6.12.1-msm8916`) Phosh Wayland tablet** using `lk2nd v23.1` + postmarketOS `v26.06`, with hardware-accelerated Freedreno `FD307` graphics (`Mesa 26.1.6`), `2.7 GiB zstd` zram swap, a `65%` speaker-protection cap for `tfa9895`, full-disk eMMC utilization (`10.4 GiB` rootfs), zero-lockout USB/Wi-Fi SSH + TWRP recovery safety, and user-modifiable hardware & capacitive bezel buttons (`tabs8-buttons`).
+
+---
+
+## Tier 2 — 2-Minute Presentation
+
+### Boot & Runtime Stack
+```text
+Samsung aboot (T355YDOU1CQJ2, untouched)
+  ├── [Vol- + Home + Power] ──▶ Download Mode (Odin / Heimdall)
+  ├── [Vol+ + Home + Power] ──▶ TWRP 3.5.2 (mmcblk0p17, untouched)
+  └── [boot / mmcblk0p16]   ──▶ lk2nd v23.1 (512 KiB clean boot)
+         └── [extlinux.conf on mmcblk0p28 subpartition p1]
+                └── Linux 6.12.1-msm8916 aarch64
+                       ├── Adreno 306 / Freedreno FD307 (Mesa 26.1.6)
+                       ├── Phosh + phoc Wayland + Stevia OSK
+                       ├── PulseAudio 17.0 (65% speaker cap via systemd user unit)
+                       ├── NetworkManager (wlan0 + usb0 unudhcpd 172.16.42.1)
+                       └── tabs8-buttons (hwdb f13/f14 + non-grab uinput + XF86HomePage)
+```
+
+### Key Design Pillars
+1. **Verified Backup First:** `scripts/backup_device.py` backs up GPT, all 25 critical partitions, `system`, `cache`, and `userdata` with device-vs-host SHA-256 verification before any write.
+2. **Non-Destructive Recovery Doors:** `aboot` and TWRP (`recovery`) stay untouched, and `lk2nd` replaces only `boot`. `flash_from_twrp.py` streams sparse images over TWRP ADB with `dd` rehearsal and read-back hashes.
+3. **Zero-Lockout Remote Admin:** Key-based SSH on both `usb0` (`172.16.42.1`) and LAN Wi-Fi (`nftables` port 22 open, Wi-Fi power-save disabled, auto-suspend disabled, `panic=5`).
+4. **Hardware-Safe Defaults:** Auto-brightness disabled (`s6d7aa0` glitch mitigation), `65%` speaker cap (`nxp,tfa9895`), `vm.swappiness=100` on `zram0`, and modifiable Home/capacitive buttons.
+
+---
+
+## Tier 3 — 5-Minute Quick Start
+
+### 1. Host Utilities
+- **Tiered Android Backup (offline to external storage):**
+  ```bash
+  python scripts/backup_device.py --adb <path-to-adb> --out <external-backup-dir> --min-battery 12 --min-free-gb 8.0
+  ```
+- **Stream Sparse Rootfs & `lk2nd` via TWRP ADB:**
+  ```bash
+  python scripts/flash_from_twrp.py --adb <path-to-adb> --rootfs <hardened.simg> --boot <lk2nd-clean512k.img>
+  ```
+
+### 2. Connect Over SSH
+- **USB Ethernet (NCM gadget):** `ssh root@172.16.42.1` (Windows: bind `Microsoft -> UsbNcm Host Device` if Samsung's composite driver leaves `NCMNET` unbound).
+- **Wi-Fi LAN:** Connect to your Wi-Fi SSID in Phosh Settings, then `ssh root@<tablet-lan-ip>`.
+
+### 3. Configure Hardware & Capacitive Buttons
+- **On tablet:** Open **"Hardware Buttons"** from the Phosh app grid, or edit `/etc/tabs8-buttons.conf`.
+- **Via SSH / Terminal (`user` has passwordless `sudo` for `/usr/local/bin/tabs8-buttons`):**
+  ```bash
+  sudo tabs8-buttons show
+  sudo tabs8-buttons presets
+  sudo tabs8-buttons set left apps
+  sudo tabs8-buttons set right back
+  sudo tabs8-buttons set home overview
+  ```
+- **Available presets:** `back` (`Alt+Left`), `menu` (`F10`), `overview` (`XF86HomePage`), `apps` (`Super+a`), `quick-settings` (`Super+s`), `notifications` (`Super+v`), `switch-app` (`Alt+Tab`), `close-app` (`Alt+F4`), `escape`, `xf86back`, `osk`, `disabled`, or `key:<mod>+<key>`.
+
+---
+
+## Tier 4 — 15-Minute Deep Dive
+
+### Verified Hardware & Kernel Matrix (`Linux 6.12.1-msm8916` on `SM-T355Y`)
+
+| Subsystem | Driver / Stack | Status & Tuning |
+|---|---|---|
+| CPU / Boot | 4× Cortex-A53 (`aarch64`), `lk2nd v23.1` | Verified `6.12.1-msm8916` via `extlinux.conf` (`panic=5`) |
+| GPU / Display | `msm_mdp`, Adreno 306, `s6d7aa0` DSI, `lp8556` | Freedreno `FD307` (`Mesa 26.1.6`), GLES 3.0; `ambient-enabled=false` |
+| Audio | `samsung-a2015` ALSA UCM + `tfa9895` + PulseAudio 17.0 | WirePlumber audio disabled (`51-pulseaudio.conf`); `tabs8-audio-cap.service` caps `HiFi__Speaker__sink` at `65%` |
+| Memory / Storage | 1.8 GiB RAM, `zram0` `2.7 GiB zstd`, `loop0p2` ext4 | Rootfs expanded online to `10.4 GiB` (`7.9–8.0 GiB` free, `20%` used) |
+| Wi-Fi / BT / LTE | `wcn3660b` (stock NV), `hci0`, `wwan0qmi0` | `wifi.powersave = 2`; `wlan0` & `usb0` SSH active; BT unblocked |
+| Touch & Buttons | `zinitix,bt532` (`event4`), `gpio-keys` (`event2`) | `KEYBOARD_KEY_00=f13`, `KEYBOARD_KEY_01=f14` via hwdb + non-grab `tabs8-buttons-daemon`; `Home` -> `toggle-overview` |
+| Sensors / Power | `lis2hh12`, `gpio-hall-sensor`, `max170xx_battery` | `iio-sensor-proxy` active; `sleep-inhibitor.service` masked (empty `/sys/power/state`) |
+
+### Audio Architecture Discovery (`PulseAudio` vs `PipeWire`)
+postmarketOS `v26.06` (`samsung-gt58` Phosh) ships `postmarketos-base-ui-audio-backend-pulseaudio` with `/usr/share/wireplumber/wireplumber.conf.d/51-pulseaudio.conf` disabling WirePlumber's audio/Bluetooth monitors (`PipeWire` serves `libcamera`/`xdg-desktop-portal-wlr` only). Volume capping MUST therefore target PulseAudio (`pactl set-sink-volume alsa_output.platform-7702000.sound.HiFi__Speaker__sink 65%`), enforced automatically on user session login by `/etc/systemd/user/tabs8-audio-cap.service`.
+
+### Button Mapping Architecture (`tabs8-buttons`)
+1. `/etc/udev/hwdb.d/99-tabs8-capacitive-keys.hwdb` remaps Zinitix capacitive scan codes (`KEYBOARD_KEY_00`/`01`) to neutral `f13`/`f14` so Firefox/GTK apps never double-fire raw `KEY_BACK`. Touchscreen `EV_ABS` (`265800000000003`) stays untouched.
+2. `/usr/local/bin/tabs8-buttons-daemon` opens `platform-78b9000.i2c-event` and `platform-gpio-keys-event` read-only (never calls `EVIOCGRAB`), watches `/etc/tabs8-buttons.conf` for live reloads, and emits key combos through a persistent `/dev/uinput` virtual keyboard (`tabs8-virtual-keys`) or toggles Phosh's OSK via DBus (`sm.puri.OSK0`).
+3. Phosh's native `org.gnome.shell.keybindings toggle-overview=['XF86HomePage']` handles `Home -> Overview`, while `tabs8-buttons set home <preset>` clears/restores it cleanly if overridden.
+
+### Known Mainline Caveats
+- **Offline Charging (`max77849`):** No mainline USB charger/MUIC hotplug driver — battery maintains charge well while running/idling, and charges full speed when powered off on a wall charger.
+- **Mainline `reboot recovery` vs Physical Recovery Keys:** `sync && reboot recovery` from mainline `6.12.1` does not reliably signal Samsung `T355YDOU1CQJ2` `aboot` to bring up ADB-enabled TWRP hands-free; TWRP (`/dev/mmcblk0p17`) remains intact and is entered physically via **Vol+ + Home + Power** (and Download Mode via **Vol- + Home + Power**).
+- **Cameras:** Front/rear sensors (`SR200PC20`/`SR544`) remain unsupported on mainline.
+- **OSK Bottom Strip Watch Item:** Phosh `phosh-osk-stevia` defaults to `scaling=['auto-portrait', 'auto-landscape']`; if a bottom layout gap appears during extended usage, test `gsettings set mobi.phosh.osk scaling "[]"` or capture a live screenshot for inspection.
+
+---
+
+## Tier 5 — 1-Hour Deep Tour (Repository & Operations Map)
+
+- [`docs/01-device-research.md`](01-device-research.md) — Hardware teardown, TrustZone `ELF64` verification, full 28-partition GPT table, I2C buses, input/display/audio/power findings.
+- [`docs/02-requirements.md`](02-requirements.md) — Functional, host resource, safety/reversibility, and usability/protection requirements (`FR`/`HR`/`SR`/`UR`).
+- [`docs/03-critical-analysis.md`](03-critical-analysis.md) — Critical evaluation of bootloader risks, `s6d7aa0`/`tfa9895`/`max77849` hazards, and storage/remote-build constraints.
+- [`docs/04-specifications.md`](04-specifications.md) — Partition contract, software hardening specs, backup manifest spec, and hardware acceptance matrix.
+- [`docs/05-implementation-plan.md`](05-implementation-plan.md) — Phased execution plan (Phases 0–6) plus final live verification record.
+- [`scripts/backup_device.py`](../scripts/backup_device.py) — Tiered ADB backup tool with battery/disk guards and SHA-256 verification.
+- [`scripts/flash_from_twrp.py`](../scripts/flash_from_twrp.py) — Sparse image + `lk2nd` TWRP streamer with `dd` rehearsal (`toybox dd` workaround) and device read-back verification.
+- [`CONTINUATION.md`](../CONTINUATION.md) — Session ledger & final milestone summary.
+
+### Restoring to Stock / LineageOS Android
+1. Boot into TWRP (`Vol+ + Home + Power`) or Download Mode (`Vol- + Home + Power`).
+2. Restore `partitions/boot.img` to `mmcblk0p16` (`heimdall flash --BOOT boot.img` or TWRP `dd`).
+3. Restore `system.img.gz` + `cache.img.gz` to `mmcblk0p25`/`p26`, recreate ext4 on `userdata` (`mmcblk0p28`), and unpack `userdata_media.tar.gz` / `userdata_apps_data.tar.gz` from external backup storage.

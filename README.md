@@ -6,6 +6,7 @@ Mainline Linux bring-up for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y
 
 ## Documentation
 
+- [Field Guide (5 Tiers)](docs/guide.md)
 - [01 — Device Research](docs/01-device-research.md)
 - [02 — Engineering Requirements](docs/02-requirements.md)
 - [03 — Critical Analysis](docs/03-critical-analysis.md)
@@ -15,3 +16,4 @@ Mainline Linux bring-up for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y
 ## Utilities
 
 - [`scripts/backup_device.py`](scripts/backup_device.py) — Tiered, SHA-256 verified ADB partition & userdata backup tool (streams directly to external storage with battery and free-space guards).
+- [`scripts/flash_from_twrp.py`](scripts/flash_from_twrp.py) — Streams sparse rootfs & `lk2nd` images over TWRP ADB with `dd` rehearsal and device-side read-back verification.
