@@ -91,7 +91,7 @@ postmarketOS `v26.06` (`samsung-gt58` Phosh) ships `postmarketos-base-ui-audio-b
 - **Offline Charging (`max77849`):** No mainline USB charger/MUIC hotplug driver — battery maintains charge well while running/idling, and charges full speed when powered off on a wall charger.
 - **Mainline `reboot recovery` vs Physical Recovery Keys:** `sync && reboot recovery` from mainline `6.12.1` does not reliably signal Samsung `T355YDOU1CQJ2` `aboot` to bring up ADB-enabled TWRP hands-free; TWRP (`/dev/mmcblk0p17`) remains intact and is entered physically via **Vol+ + Home + Power** (and Download Mode via **Vol- + Home + Power**).
 - **Cameras:** Front/rear sensors (`SR200PC20`/`SR544`) remain unsupported on mainline.
-- **OSK Bottom Strip Watch Item:** Phosh `phosh-osk-stevia` defaults to `scaling=['auto-portrait', 'auto-landscape']`; if a bottom layout gap appears during extended usage, test `gsettings set mobi.phosh.osk scaling "[]"` or capture a live screenshot for inspection.
+- **Brightness Scanout Shift (`s6d7aa0` DSI):** Runtime DSI brightness writes on `6.12.1-msm8916` trigger `msm_dsi_host_cmd_rx:Invalid response cmd` / `dsi_err_worker: status=5`, re-locking the DSI PHY PLL mid-frame (`56250000 Hz` vs `56246337 Hz`) and shifting the physical panel scanout upward so a bottom strip grows unusable downstream of the Wayland framebuffer. Mitigated by disabling both `ambient-enabled` and `idle-dim` (`idle-dim=false` in `99-tabs8-power.gschema.override`); if moving the brightness slider shifts the display, tap **Power** off and back on to force a clean `DSI-1` modeset (permanent fix requires upstream kernel patch `drm/msm/dsi: round 6G byte clock rate to the PLL-achievable value`).
 
 ---
 

@@ -16,14 +16,14 @@ Convert the attached **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y`, `samsung
   - Flashed via TWRP `3.5.2` using [`scripts/flash_from_twrp.py`](scripts/flash_from_twrp.py) with `dd` rehearsal and full device-side read-back verification (`recovery` untouched).
 - **Phase 5 (Post-Boot Tuning & Verification) — COMPLETE & PERSISTED ACROSS REBOOT:**
   - **Storage & Memory:** Online `resize2fs /dev/loop0p2` expanded `/` to `10.4G` (`8.0G` free, `20%` used); `2.7G zstd` `zram0` swap (`vm.swappiness=100`, `vm.page-cluster=0`).
-  - **Power & Systemd:** Disabled GNOME idle auto-suspend, masked `sleep-inhibitor.service` (empty `/sys/power/state`), disabled Wi-Fi power-save (`wifi.powersave = 2`); `0` failed systemd units.
-  - **Graphics & Audio:** Verified Freedreno `FD307` (`Mesa 26.1.6`) OpenGL ES 3.0 on GBM & Wayland (`ambient-enabled=false`); verified PulseAudio 17.0 sinks + persistent `65%` speaker cap (`/etc/systemd/user/tabs8-audio-cap.service`) for `tfa9895` protection.
+  - **Power & Systemd:** Disabled GNOME idle auto-suspend, `ambient-enabled`, and `idle-dim` (`99-tabs8-power.gschema.override`), masked `sleep-inhibitor.service` (empty `/sys/power/state`), disabled Wi-Fi power-save (`wifi.powersave = 2`); `0` failed systemd units.
+  - **Graphics & Audio:** Verified Freedreno `FD307` (`Mesa 26.1.6`) OpenGL ES 3.0 on GBM & Wayland and captured live `grim` framebuffer verification (`768×1024`, clean downstream of GPU); verified PulseAudio 17.0 sinks + persistent `65%` speaker cap (`/etc/systemd/user/tabs8-audio-cap.service`) for `tfa9895` protection.
   - **Modifiable Hardware & Capacitive Buttons (`tabs8-buttons`):** Bound physical Home to Phosh Overview (`toggle-overview=['XF86HomePage']`), remapped Zinitix `bt532` capacitive scan codes via hwdb (`f13`/`f14`), deployed non-grab `/dev/uinput` daemon (`tabs8-buttons.service`), `/etc/tabs8-buttons.conf`, CLI `tabs8-buttons`, and Phosh launcher `"Hardware Buttons"`.
   - **Recovery Note:** Mainline `6.12.1` `reboot recovery` does not trigger Samsung `aboot` to enumerate ADB TWRP automatically; TWRP (`recovery`) stays intact for physical `Vol+ + Home + Power` entry.
 - **Phase 6 (Documentation) — COMPLETE:**
   - Added 5-tier [`docs/guide.md`](docs/guide.md) and finalized [`docs/05-implementation-plan.md`](docs/05-implementation-plan.md).
 
-## Optional Physical User Follow-Ups
+## Optional User Follow-Ups
 
 1. Test pressing **Home** inside an app, **Right capacitive (Back)**, and **Left capacitive (Menu)** on the live tablet to confirm Zinitix capacitive touchkey interrupts match expectations.
-2. If the bottom unusable screen strip reappears after extended usage, notify an agent so a live Wayland screenshot can be captured immediately (top suspect: `mobi.phosh.osk` `scaling` `['auto-portrait', 'auto-landscape']`).
+2. **Optional Kernel Patch:** `idle-dim=false` stops idle brightness transitions from shifting the `s6d7aa0` DSI scanout; to also make the manual brightness slider glitch-free (`dsi_err_worker: status=5`), apply upstream `drm/msm/dsi: round 6G byte clock rate to the PLL-achievable value`.
