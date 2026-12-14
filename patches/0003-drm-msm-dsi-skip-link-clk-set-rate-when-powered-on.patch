@@ -1,0 +1,25 @@
+From: Local Fix (TabS8_Linux)
+Subject: drm/msm/dsi: skip link_clk_set_rate in xfer_prepare when already powered on
+
+On SM-T355Y (msm8916 28nm DSI PHY), dsi_pll_28nm_clk_round_rate() returns
+the requested rate verbatim without quantizing to the fractional-N PLL step
+(694884000 Hz requested vs 694847460 Hz achievable). Because of this,
+calls to link_clk_set_rate() from msm_dsi_host_xfer_prepare() during runtime
+DCS backlight updates while power_on is true still reprogram the 28nm PLL
+mid-frame, causing horizontal scanout lines and bottom wrap corruption on the
+s6d7aa0 video-mode panel. Skip link_clk_set_rate() when msm_host->power_on
+is already true; msm_dsi_host_power_on() still configures link clocks at
+modeset/power-on time.
+
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2056,7 +2056,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 	 * mdp clock need to be enabled to receive dsi interrupt
+ 	 */
+ 	pm_runtime_get_sync(&msm_host->pdev->dev);
+-	cfg_hnd->ops->link_clk_set_rate(msm_host);
++	if (!msm_host->power_on)
++		cfg_hnd->ops->link_clk_set_rate(msm_host);
+ 	cfg_hnd->ops->link_clk_enable(msm_host);
+ 
+ 	/* TODO: vote for bus bandwidth */
