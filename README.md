@@ -17,3 +17,8 @@ Mainline Linux bring-up for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y
 
 - [`scripts/backup_device.py`](scripts/backup_device.py) — Tiered, SHA-256 verified ADB partition & userdata backup tool (streams directly to external storage with battery and free-space guards).
 - [`scripts/flash_from_twrp.py`](scripts/flash_from_twrp.py) — Streams sparse rootfs & `lk2nd` images over TWRP ADB with `dd` rehearsal and device-side read-back verification.
+
+## Kernel Patches
+
+- [`patches/0001-drm-msm-dsi-round-6g-byte-clock-rate.patch`](patches/0001-drm-msm-dsi-round-6g-byte-clock-rate.patch) — Rounds `drm/msm/dsi` 6G byte clock rates to the PLL-achievable rate to prevent mid-frame PLL re-locks on DSI DCS transfers.
+- [`patches/0002-drm-panel-s6d7aa0-drop-dsi-bta-get-brightness.patch`](patches/0002-drm-panel-s6d7aa0-drop-dsi-bta-get-brightness.patch) — Removes `s6d7aa0_bl_get_brightness` MIPI DSI BTA read-back in video mode so reading `actual_brightness` uses the cached backlight value without DSI FIFO/timeout errors (`status=5`).

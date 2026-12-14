@@ -1,0 +1,25 @@
+--- a/drivers/gpu/drm/panel/panel-samsung-s6d7aa0.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6d7aa0.c
+@@ -194,22 +194,8 @@
+ 	return 0;
+ }
+ 
+-static int s6d7aa0_bl_get_brightness(struct backlight_device *bl)
+-{
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
+-	u16 brightness;
+-	int ret;
+-
+-	ret = mipi_dsi_dcs_get_display_brightness(dsi, &brightness);
+-	if (ret < 0)
+-		return ret;
+-
+-	return brightness & 0xff;
+-}
+-
+ static const struct backlight_ops s6d7aa0_bl_ops = {
+ 	.update_status = s6d7aa0_bl_update_status,
+-	.get_brightness = s6d7aa0_bl_get_brightness,
+ };
+ 
+ static struct backlight_device *
