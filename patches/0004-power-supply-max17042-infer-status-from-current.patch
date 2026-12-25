@@ -1,0 +1,37 @@
+--- ../max17042_battery.c.orig	2026-12-25 05:39:59.276826567 +0000
++++ drivers/power/supply/max17042_battery.c	2026-12-25 05:39:59.276908367 +0000
+@@ -116,6 +116,34 @@
+ 
+ 	ret = power_supply_am_i_supplied(chip->battery);
+ 	if (ret < 0) {
++		if (ret == -ENODEV && chip->pdata->enable_current_sense) {
++			int inst_current;
++
++			ret = regmap_read(chip->regmap, MAX17042_Current, &data);
++			if (ret < 0)
++				return ret;
++			inst_current = sign_extend32(data, 15);
++
++			ret = regmap_read(chip->regmap, MAX17042_FullCAP, &charge_full);
++			if (ret < 0)
++				return ret;
++			ret = regmap_read(chip->regmap, MAX17042_RepCap, &charge_now);
++			if (ret < 0)
++				return ret;
++
++			if (inst_current > 0) {
++				if ((charge_full - charge_now) <= MAX17042_FULL_THRESHOLD)
++					*status = POWER_SUPPLY_STATUS_FULL;
++				else
++					*status = POWER_SUPPLY_STATUS_CHARGING;
++			} else if (inst_current == 0 &&
++				   (charge_full - charge_now) <= MAX17042_FULL_THRESHOLD) {
++				*status = POWER_SUPPLY_STATUS_FULL;
++			} else {
++				*status = POWER_SUPPLY_STATUS_DISCHARGING;
++			}
++			return 0;
++		}
+ 		*status = POWER_SUPPLY_STATUS_UNKNOWN;
+ 		return 0;
+ 	}

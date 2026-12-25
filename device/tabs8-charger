@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""Userspace charger & MUIC manager for Maxim MAX77849 on SM-T355Y (samsung-gt58).
+
+Discovers the i2c-<N> bus for 78b5000.i2c, verifies chip IDs before any write,
+configures CHG_CNFG_00/02/04/06/09/12 safely, triggers BC1.2 detection when
+needed, soft-ramps input current limit with AICL UVLO backoff, and enforces
+battery thermal cutoffs.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import json
+import os
+import pathlib
+import signal
+import sys
+import time
+
+I2C_SLAVE = 0x0703
+I2C_SMBUS = 0x0720
+I2C_SMBUS_READ = 1
+I2C_SMBUS_WRITE = 0
+I2C_SMBUS_BYTE_DATA = 2
+
+BUS_MATCH = "78b5000.i2c"
+ADDR_MUIC = 0x25
+ADDR_PMIC = 0x66
+
+# Expected chip IDs
+MUIC_EXPECTED_ID = 0x9D
+PMIC_EXPECTED_ID1 = 0x49
+
+# MUIC registers (0x25)
+REG_MUIC_ID = 0x00
+REG_MUIC_STATUS1 = 0x04
+REG_MUIC_STATUS2 = 0x05
+REG_MUIC_STATUS3 = 0x06
+REG_MUIC_CDETCTRL1 = 0x0A
+CDETCTRL1_CHGTYPM = 0x02
+
+# PMIC/Charger registers (0x66)
+REG_PMIC_ID1 = 0x20
+REG_PMIC_ID2 = 0x21
+REG_CHG_INT = 0xB0
+REG_CHG_INT_OK = 0xB2
+REG_CHG_DTLS_00 = 0xB3
+REG_CHG_DTLS_01 = 0xB4
+REG_CHG_DTLS_02 = 0xB5
+REG_CHG_CNFG_00 = 0xB7
+REG_CHG_CNFG_01 = 0xB8
+REG_CHG_CNFG_02 = 0xB9
+REG_CHG_CNFG_03 = 0xBA
+REG_CHG_CNFG_04 = 0xBB
+REG_CHG_CNFG_06 = 0xBD
+REG_CHG_CNFG_09 = 0xC0
+REG_CHG_CNFG_10 = 0xC1
+REG_CHG_CNFG_12 = 0xC3
+
+CHG_INT_OK_CHGIN_OK = 0x40
+CHG_CNFG_00_CHG_EN = 0x01
+CHG_CNFG_00_OTG = 0x02
+CHG_CNFG_00_BUCK_EN = 0x04
+CHG_CNFG_00_BOOST = 0x08
+CHG_CNFG_02_CC_MASK = 0x3F
+CHG_CNFG_04_CV_MASK = 0x1F
+CHG_CNFG_06_PROT_MASK = 0x0C
+CHG_CNFG_09_ILIM_MASK = 0x7F
+CHG_CNFG_12_CHGINSEL = 0x20
+BYP_DTLS_CHGIN_REG = 0x08
+
+CV_4350MV = 0x1D
+CV_4200MV = 0x16
+
+ILIM_STEP_MA = 25
+CC_STEP_MA = 40
+ILIM_FLOOR_MA = 300
+ILIM_SAFE_MA = 450
+
+# Adaptive AICL tuning (resistance-aware)
+PROBE_INTERVAL_S = 15.0
+SAG_HOLD_TICKS = 5        # ~10s at 2s daemon tick before mild backoff
+BACKOFF_MILD_STEPS = 1    # -25 mA on sustained mild CHGIN<MBAT / reg loop
+BACKOFF_HARD_STEPS = 2    # -50 mA on dropout (chg_dtls>=7) or USBIN < 4300 mV
+BACKOFF_UVLO_STEPS = 4    # -100 mA on hard UVLO (chgin_dtls==0)
+RAMP_BACKOFF_STEPS = 2    # -50 mA on initial attach ramp limit
+
+CHGTYP_NAMES = {
+    0: "NONE",
+    1: "USB_SDP",
+    2: "CDP",
+    3: "DCP",
+    4: "500MA",
+    5: "1A",
+    6: "SPECIAL_2A",
+    7: "RFU",
+}
+
+CHGIN_DTLS_NAMES = {
+    0: "UVLO",
+    1: "CHGIN<MBAT",
+    2: "OVLO",
+    3: "VBUS_GOOD",
+}
+
+CHGTYP_TARGETS_MA = {
+    3: (1800, 1800),  # DCP
+    6: (1800, 1800),  # SPECIAL_2A
+    2: (1200, 1400),  # CDP
+    5: (1000, 1000),  # 1A
+    1: (500, 500),    # USB SDP
+    4: (500, 500),    # 500mA
+    0: (500, 500),    # fallback
+    7: (500, 500),    # RFU fallback
+}
+
+BATT_DIR = pathlib.Path("/sys/class/power_supply/max170xx_battery")
+EXTCON_STATE = pathlib.Path("/sys/class/extcon/extcon0/state")
+USBIN_ADC = pathlib.Path("/sys/bus/iio/devices/iio:device0/in_voltage0_input")
+VSYS_ADC = pathlib.Path("/sys/bus/iio/devices/iio:device0/in_voltage7_input")
+STATE_DIR = pathlib.Path("/run/tabs8-charger")
+STATE_FILE = STATE_DIR / "state.json"
+
+CPU_GOV_PATH = pathlib.Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor")
+CPU_FREQ_PATH = pathlib.Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+PROC_INTERRUPTS = pathlib.Path("/proc/interrupts")
+INPUT_IRQ_TOKENS = ("bt532", "pm8941_pwrkey", "pm8941_resin", "Volume Up", "Home", "Hall Effect Sensor")
+POWERSAVE_IDLE_S = 20.0
+
+CHG_DTLS_STATES = {
+    0: "Pre-Charge",
+    1: "Fast Charging (CC)",
+    2: "Fast Charging (CV)",
+    3: "Top-Off",
+    4: "Full",
+    5: "Top-Off Timer",
+    6: "Timer Fault",
+    7: "Not Charging",
+    8: "Discharging",
+    10: "Discharging",
+    11: "Discharging",
+}
+
+
+class SmbusData(ctypes.Union):
+    _fields_ = [("byte", ctypes.c_uint8), ("word", ctypes.c_uint16), ("block", ctypes.c_uint8 * 34)]
+
+
+class SmbusIoctlData(ctypes.Structure):
+    _fields_ = [
+        ("read_write", ctypes.c_uint8),
+        ("command", ctypes.c_uint8),
+        ("size", ctypes.c_uint32),
+        ("data", ctypes.POINTER(SmbusData)),
+    ]
+
+
+def find_bus_path() -> str:
+    for entry in sorted(pathlib.Path("/sys/bus/i2c/devices").glob("i2c-*")):
+        candidates = [entry, entry / "device"]
+        for cand in candidates:
+            if not cand.exists():
+                continue
+            try:
+                target = os.path.realpath(cand)
+            except OSError:
+                continue
+            if BUS_MATCH in target:
+                bus_num = entry.name.split("-", 1)[1]
+                return f"/dev/i2c-{bus_num}"
+    raise RuntimeError(f"Could not locate I2C bus for {BUS_MATCH}")
+
+
+class I2CBus:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.fd = os.open(path, os.O_RDWR)
+        self._cur_addr: int | None = None
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> "I2CBus":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def _select(self, addr: int) -> None:
+        if self._cur_addr != addr:
+            fcntl.ioctl(self.fd, I2C_SLAVE, addr)
+            self._cur_addr = addr
+
+    def read_byte_data(self, addr: int, reg: int) -> int:
+        self._select(addr)
+        data = SmbusData()
+        args = SmbusIoctlData(
+            read_write=I2C_SMBUS_READ,
+            command=reg & 0xFF,
+            size=I2C_SMBUS_BYTE_DATA,
+            data=ctypes.pointer(data),
+        )
+        fcntl.ioctl(self.fd, I2C_SMBUS, args)
+        return int(data.byte)
+
+    def write_byte_data(self, addr: int, reg: int, val: int) -> None:
+        self._select(addr)
+        data = SmbusData()
+        data.byte = val & 0xFF
+        args = SmbusIoctlData(
+            read_write=I2C_SMBUS_WRITE,
+            command=reg & 0xFF,
+            size=I2C_SMBUS_BYTE_DATA,
+            data=ctypes.pointer(data),
+        )
+        fcntl.ioctl(self.fd, I2C_SMBUS, args)
+
+    def update_bits(self, addr: int, reg: int, mask: int, val: int) -> int:
+        old = self.read_byte_data(addr, reg)
+        new = (old & ~mask) | (val & mask)
+        if new != old:
+            self.write_byte_data(addr, reg, new)
+        return new
+
+
+def read_sysfs(path: pathlib.Path, default: str = "N/A") -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def read_batt_temp_decidegc() -> int | None:
+    raw = read_sysfs(BATT_DIR / "temp", "")
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def verify_ids(bus: I2CBus) -> tuple[int, int, int]:
+    muic_id = bus.read_byte_data(ADDR_MUIC, REG_MUIC_ID)
+    pmic_id1 = bus.read_byte_data(ADDR_PMIC, REG_PMIC_ID1)
+    pmic_id2 = bus.read_byte_data(ADDR_PMIC, REG_PMIC_ID2)
+    if muic_id != MUIC_EXPECTED_ID or pmic_id1 != PMIC_EXPECTED_ID1:
+        raise RuntimeError(
+            f"MAX77849 ID mismatch: muic_id={muic_id:#04x} (exp {MUIC_EXPECTED_ID:#04x}), "
+            f"pmic_id1={pmic_id1:#04x} (exp {PMIC_EXPECTED_ID1:#04x})"
+        )
+    return muic_id, pmic_id1, pmic_id2
+
+
+def ensure_unlocked(bus: I2CBus) -> None:
+    val = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_06)
+    if (val & CHG_CNFG_06_PROT_MASK) != CHG_CNFG_06_PROT_MASK:
+        bus.write_byte_data(ADDR_PMIC, REG_CHG_CNFG_06, 0x0C)
+
+
+def set_chg_disabled(bus: I2CBus) -> None:
+    ensure_unlocked(bus)
+    bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_00, CHG_CNFG_00_CHG_EN | CHG_CNFG_00_BUCK_EN, CHG_CNFG_00_BUCK_EN)
+    bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_02, CHG_CNFG_02_CC_MASK, 0)
+    bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, ILIM_SAFE_MA // ILIM_STEP_MA)
+
+
+def read_snapshot(bus: I2CBus) -> dict[str, int]:
+    st2 = bus.read_byte_data(ADDR_MUIC, REG_MUIC_STATUS2)
+    int_ok = bus.read_byte_data(ADDR_PMIC, REG_CHG_INT_OK)
+    dtls0 = bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_00)
+    dtls1 = bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_01)
+    dtls2 = bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_02)
+    c00 = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_00)
+    c02 = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_02)
+    c04 = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_04)
+    c06 = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_06)
+    c09 = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_09)
+    c12 = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_12)
+    return {
+        "st2": st2,
+        "vbvolt": (st2 >> 6) & 1,
+        "dxovp": (st2 >> 5) & 1,
+        "chgdetrun": (st2 >> 3) & 1,
+        "chgtyp": st2 & 0x07,
+        "int_ok": int_ok,
+        "chgin_ok": 1 if (int_ok & CHG_INT_OK_CHGIN_OK) else 0,
+        "dtls0": dtls0,
+        "chgin_dtls": (dtls0 >> 5) & 0x03,
+        "dtls1": dtls1,
+        "bat_dtls": (dtls1 >> 4) & 0x07,
+        "chg_dtls": dtls1 & 0x0F,
+        "dtls2": dtls2,
+        "byp_dtls": dtls2 & 0x0F,
+        "c00": c00,
+        "c02": c02,
+        "c04": c04,
+        "c06": c06,
+        "c09": c09,
+        "c12": c12,
+    }
+
+
+def log(msg: str) -> None:
+    print(f"[tabs8-charger] {msg}", flush=True)
+
+
+def _read_int(path: pathlib.Path, default: int = 0) -> int:
+    raw = read_sysfs(path, "")
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _trigger_battery_uevent() -> None:
+    try:
+        (BATT_DIR / "uevent").write_text("change\n")
+    except OSError:
+        pass
+
+
+def _read_input_irq_sum() -> int:
+    try:
+        text = PROC_INTERRUPTS.read_text()
+    except OSError:
+        return 0
+    total = 0
+    for line in text.splitlines():
+        if not any(tok in line for tok in INPUT_IRQ_TOKENS):
+            continue
+        for col in line.split()[1:]:
+            if not col.isdigit():
+                break
+            total += int(col)
+    return total
+
+
+def _read_cpu_governor() -> str:
+    return read_sysfs(CPU_GOV_PATH, "unknown")
+
+
+def _set_cpu_governor(gov: str) -> bool:
+    if _read_cpu_governor() == gov:
+        return False
+    try:
+        CPU_GOV_PATH.write_text(gov + "\n")
+        return True
+    except OSError as exc:
+        log(f"CPU governor write error ({gov}): {exc}")
+        return False
+
+
+_last_published_active: bool | None = None
+
+
+def publish_state(snap: dict[str, int], sag_streak: int = 0) -> None:
+    global _last_published_active
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o755)
+        cap = _read_int(BATT_DIR / "capacity")
+        v_uv = _read_int(BATT_DIR / "voltage_now")
+        i_ua = _read_int(BATT_DIR / "current_now")
+        i_avg_ua = _read_int(BATT_DIR / "current_avg")
+        temp_raw = _read_int(BATT_DIR / "temp")
+        cycles = _read_int(BATT_DIR / "cycle_count")
+        c_now_uah = _read_int(BATT_DIR / "charge_now")
+        c_full_uah = _read_int(BATT_DIR / "charge_full")
+        health = read_sysfs(BATT_DIR / "health", "Unknown")
+        usbin_uv = _read_int(USBIN_ADC)
+        vsys_uv = _read_int(VSYS_ADC)
+
+        v_mv = round(v_uv / 1000)
+        i_ma = round(i_ua / 1000)
+        i_avg_ma = round(i_avg_ua / 1000)
+        power_w = round((v_uv / 1_000_000) * (i_ua / 1_000_000), 2)
+        c_now_mah = round(c_now_uah / 1000)
+        c_full_mah = round(c_full_uah / 1000)
+        usbin_mv = round(usbin_uv / 1000)
+        ilim_ma = (snap["c09"] & CHG_CNFG_09_ILIM_MASK) * ILIM_STEP_MA
+
+        charging_active = bool(snap["vbvolt"] or snap["chgin_ok"] or snap["chgin_dtls"] == 3)
+        cable_r_mohm = (
+            round(((5000 - usbin_mv) / ilim_ma) * 1000)
+            if (charging_active and ilim_ma >= 300 and 3500 < usbin_mv < 5000)
+            else 0
+        )
+        cv_reg = snap["c04"] & CHG_CNFG_04_CV_MASK
+        cv_mv = 4200 if cv_reg == CV_4200MV else (4350 if cv_reg == CV_4350MV else 3650 + cv_reg * 25)
+
+        eta_min = 0
+        eta_kind = ""
+        rate_ma = i_avg_ma if abs(i_avg_ma) >= 50 else i_ma
+        if rate_ma >= 50 and c_full_mah > c_now_mah:
+            eta_min = round(((c_full_mah - c_now_mah) / rate_ma) * 60)
+            eta_kind = "full"
+        elif rate_ma <= -50 and c_now_mah > 0:
+            eta_min = round((c_now_mah / abs(rate_ma)) * 60)
+            eta_kind = "empty"
+
+        payload = {
+            "ts": int(time.time()),
+            "charging_active": charging_active,
+            "charger_type": CHGTYP_NAMES.get(snap["chgtyp"], str(snap["chgtyp"])),
+            "chgin_dtls": CHGIN_DTLS_NAMES.get(snap["chgin_dtls"], str(snap["chgin_dtls"])),
+            "chg_state": CHG_DTLS_STATES.get(snap["chg_dtls"], "Unknown"),
+            "byp_dtls": snap["byp_dtls"],
+            "sag_streak": sag_streak,
+            "cable_r_mohm": cable_r_mohm,
+            "ilim_ma": ilim_ma,
+            "cc_ma": (snap["c02"] & CHG_CNFG_02_CC_MASK) * CC_STEP_MA,
+            "cv_mv": cv_mv,
+            "usbin_mv": usbin_mv,
+            "vsys_mv": round(vsys_uv / 1000),
+            "capacity": cap,
+            "voltage_mv": v_mv,
+            "current_ma": i_ma,
+            "current_avg_ma": i_avg_ma,
+            "power_w": power_w,
+            "temp_c": round(temp_raw / 10.0, 1),
+            "health": health,
+            "cycles": cycles,
+            "charge_now_mah": c_now_mah,
+            "charge_full_mah": c_full_mah,
+            "eta_min": eta_min,
+            "eta_kind": eta_kind,
+            "cpu_governor": _read_cpu_governor(),
+            "cpu_khz": _read_int(CPU_FREQ_PATH),
+        }
+        tmp = STATE_DIR / "state.json.tmp"
+        tmp.write_text(json.dumps(payload) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATE_FILE)
+        if _last_published_active is not None and charging_active != _last_published_active:
+            _trigger_battery_uevent()
+        _last_published_active = charging_active
+    except OSError as exc:
+        log(f"state.json write error: {exc}")
+
+
+class ChargerController:
+    def __init__(self, bus: I2CBus) -> None:
+        self.bus = bus
+        self.retried_bc12 = False
+        self.aicl_ceiling_ma: int | None = None
+        self.sag_streak = 0
+        self.last_probe_ts = 0.0
+        self.last_backoff_ts = 0.0
+        self.last_failed_probe_reg: int | None = None
+        self.last_state_key: tuple[object, ...] | None = None
+        self.saved_governor: str | None = None
+        self.powersave_active = False
+        self.last_irq_sum: int | None = None
+        self.last_input_ts = time.monotonic()
+
+    def _emit_state(self, key: tuple[object, ...], msg: str) -> None:
+        if key != self.last_state_key:
+            self.last_state_key = key
+            log(msg)
+
+    def update_cpu_governor(self, allow_powersave: bool) -> None:
+        irq_sum = _read_input_irq_sum()
+        now = time.monotonic()
+        if self.last_irq_sum is None or irq_sum != self.last_irq_sum:
+            self.last_irq_sum = irq_sum
+            self.last_input_ts = now
+        want_powersave = allow_powersave and ((now - self.last_input_ts) >= POWERSAVE_IDLE_S)
+        if want_powersave and not self.powersave_active:
+            cur = _read_cpu_governor()
+            if cur not in ("unknown", "powersave"):
+                self.saved_governor = cur
+            if _set_cpu_governor("powersave"):
+                self.powersave_active = True
+                log(
+                    f"CPU governor -> powersave "
+                    f"(charging idle >= {int(POWERSAVE_IDLE_S)}s, saved={self.saved_governor or 'schedutil'})"
+                )
+            elif cur == "powersave":
+                self.powersave_active = True
+        elif not want_powersave and self.powersave_active:
+            restore = self.saved_governor or "schedutil"
+            _set_cpu_governor(restore)
+            self.powersave_active = False
+            reason = "charging inactive" if not allow_powersave else "user input active"
+            log(f"CPU governor -> {restore} ({reason})")
+
+    def restore_cpu_governor(self) -> None:
+        if self.powersave_active:
+            restore = self.saved_governor or "schedutil"
+            _set_cpu_governor(restore)
+            self.powersave_active = False
+            log(f"CPU governor -> {restore} (daemon exit)")
+
+    def _reset_session(self) -> None:
+        self.retried_bc12 = False
+        self.aicl_ceiling_ma = None
+        self.sag_streak = 0
+        self.last_probe_ts = 0.0
+        self.last_backoff_ts = 0.0
+        self.last_failed_probe_reg = None
+
+    def step(self) -> None:
+        snap = read_snapshot(self.bus)
+        temp = read_batt_temp_decidegc()
+        vbus_present = bool(snap["vbvolt"] or snap["chgin_ok"] or snap["chgin_dtls"] == 3)
+        thermal_ok = (temp is None) or (0 <= temp < 550)
+        self.update_cpu_governor(vbus_present and snap["chgin_dtls"] != 2 and thermal_ok)
+
+        if not vbus_present:
+            if (snap["c00"] & CHG_CNFG_00_CHG_EN) or (snap["c02"] & CHG_CNFG_02_CC_MASK):
+                set_chg_disabled(self.bus)
+            self._reset_session()
+            self._emit_state(
+                ("unplugged", snap["chgin_dtls"], snap["vbvolt"]),
+                f"unplugged/no-VBUS (VBVOLT={snap['vbvolt']} CHGIN_OK={snap['chgin_ok']} "
+                f"CHGIN_DTLS={CHGIN_DTLS_NAMES.get(snap['chgin_dtls'], snap['chgin_dtls'])}); "
+                f"charging disabled",
+            )
+            publish_state(read_snapshot(self.bus), self.sag_streak)
+            return
+
+        if snap["chgin_dtls"] == 2:
+            set_chg_disabled(self.bus)
+            self._emit_state(("ovlo",), "FAULT: CHGIN OVLO detected; charging disabled")
+            publish_state(read_snapshot(self.bus), self.sag_streak)
+            return
+
+        if temp is not None and (temp < 0 or temp >= 550):
+            set_chg_disabled(self.bus)
+            self._emit_state(
+                ("thermal_cutoff", temp // 10),
+                f"FAULT: battery temp {temp / 10:.1f}C out of safe range [0, 55)C; charging disabled",
+            )
+            publish_state(read_snapshot(self.bus), self.sag_streak)
+            return
+
+        # Re-trigger BC1.2 detection once per attach if VBVOLT is high but CHGTYP stayed 0
+        if snap["vbvolt"] == 1 and snap["chgtyp"] == 0 and snap["chgdetrun"] == 0 and not self.retried_bc12:
+            self.retried_bc12 = True
+            log("VBVOLT=1 with CHGTYP=NONE; triggering CDETCTRL1.CHGTYPM detection")
+            self.bus.update_bits(ADDR_MUIC, REG_MUIC_CDETCTRL1, CDETCTRL1_CHGTYPM, CDETCTRL1_CHGTYPM)
+            time.sleep(0.6)
+            snap = read_snapshot(self.bus)
+
+        type_max_ilim_ma, target_cc_ma = CHGTYP_TARGETS_MA.get(snap["chgtyp"], (500, 500))
+        target_cv = CV_4350MV
+        warm = temp is not None and 450 <= temp < 550
+        if warm:
+            type_max_ilim_ma = min(type_max_ilim_ma, 500)
+            target_cc_ma = min(target_cc_ma, 500)
+            target_cv = CV_4200MV
+
+        target_ilim_ma = (
+            min(type_max_ilim_ma, self.aicl_ceiling_ma)
+            if self.aicl_ceiling_ma is not None
+            else type_max_ilim_ma
+        )
+
+        floor_reg = ILIM_FLOOR_MA // ILIM_STEP_MA
+        type_max_ilim_reg = max(ILIM_FLOOR_MA, type_max_ilim_ma) // ILIM_STEP_MA
+        target_ilim_reg = max(ILIM_FLOOR_MA, target_ilim_ma) // ILIM_STEP_MA
+        target_cc_reg = target_cc_ma // CC_STEP_MA
+
+        ensure_unlocked(self.bus)
+        # Ensure CHGINSEL bit 5 is set without touching other bits
+        if (snap["c12"] & CHG_CNFG_12_CHGINSEL) == 0:
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_12, CHG_CNFG_12_CHGINSEL, CHG_CNFG_12_CHGINSEL)
+        if (snap["c04"] & CHG_CNFG_04_CV_MASK) != target_cv:
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_04, CHG_CNFG_04_CV_MASK, target_cv)
+
+        cur_ilim_reg = snap["c09"] & CHG_CNFG_09_ILIM_MASK
+        cur_cc_reg = snap["c02"] & CHG_CNFG_02_CC_MASK
+        chg_on = bool(snap["c00"] & CHG_CNFG_00_CHG_EN)
+        now = time.monotonic()
+        usbin_mv = _read_int(USBIN_ADC) // 1000
+        batt_mv = _read_int(BATT_DIR / "voltage_now") // 1000
+        reg_loop = bool(snap["byp_dtls"] & BYP_DTLS_CHGIN_REG)
+
+        # Steady-state sag resistance & backoff
+        if chg_on:
+            # Case A: Hard UVLO -> immediate -100 mA backoff
+            if snap["chgin_dtls"] == 0 and cur_ilim_reg > floor_reg:
+                new_reg = max(floor_reg, cur_ilim_reg - BACKOFF_UVLO_STEPS)
+                self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, new_reg)
+                self.aicl_ceiling_ma = new_reg * ILIM_STEP_MA
+                self.sag_streak = 0
+                self.last_failed_probe_reg = None
+                self.last_backoff_ts = now
+                self._emit_state(
+                    ("aicl_uvlo", new_reg),
+                    f"AICL backoff (hard UVLO): {cur_ilim_reg * ILIM_STEP_MA} -> "
+                    f"{self.aicl_ceiling_ma} mA (USBIN={usbin_mv}mV Vbat={batt_mv}mV)",
+                )
+                publish_state(read_snapshot(self.bus), self.sag_streak)
+                return
+
+            # Case B: Charger dropped out/suspended under CHGIN<MBAT -> immediate -50 mA backoff
+            if snap["chgin_dtls"] == 1 and snap["chg_dtls"] >= 7 and cur_ilim_reg > floor_reg:
+                new_reg = max(floor_reg, cur_ilim_reg - BACKOFF_HARD_STEPS)
+                self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, new_reg)
+                self.aicl_ceiling_ma = new_reg * ILIM_STEP_MA
+                self.sag_streak = 0
+                self.last_failed_probe_reg = None
+                self.last_backoff_ts = now
+                self._emit_state(
+                    ("aicl_dropout", new_reg),
+                    f"AICL backoff (dropout chg_dtls={snap['chg_dtls']}): "
+                    f"{cur_ilim_reg * ILIM_STEP_MA} -> {self.aicl_ceiling_ma} mA "
+                    f"(USBIN={usbin_mv}mV Vbat={batt_mv}mV)",
+                )
+                publish_state(read_snapshot(self.bus), self.sag_streak)
+                return
+
+            # Case C: Mild CHGIN<MBAT while still charging, or hardware input reg loop
+            if (snap["chgin_dtls"] == 1 and snap["chg_dtls"] in (0, 1, 2)) or reg_loop:
+                self.sag_streak += 1
+                if self.sag_streak < SAG_HOLD_TICKS:
+                    publish_state(read_snapshot(self.bus), self.sag_streak)
+                    return
+                if cur_ilim_reg > floor_reg:
+                    drop = BACKOFF_HARD_STEPS if (0 < usbin_mv < 4300) else BACKOFF_MILD_STEPS
+                    new_reg = max(floor_reg, cur_ilim_reg - drop)
+                    self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, new_reg)
+                    self.aicl_ceiling_ma = new_reg * ILIM_STEP_MA
+                    self.sag_streak = 0
+                    self.last_failed_probe_reg = None
+                    self.last_backoff_ts = now
+                    reason = "CHGIN<MBAT" if snap["chgin_dtls"] == 1 else "BYP_REG_LOOP"
+                    self._emit_state(
+                        ("aicl_sustained", new_reg),
+                        f"AICL sustained sag backoff ({reason}): "
+                        f"{cur_ilim_reg * ILIM_STEP_MA} -> {self.aicl_ceiling_ma} mA "
+                        f"(USBIN={usbin_mv}mV Vbat={batt_mv}mV)",
+                    )
+                publish_state(read_snapshot(self.bus), self.sag_streak)
+                return
+
+            # Case D: Healthy
+            if snap["chgin_dtls"] == 3 and not reg_loop:
+                self.sag_streak = 0
+
+        need_enable = (not chg_on) or cur_cc_reg == 0
+        if need_enable:
+            start_reg = min(target_ilim_reg, ILIM_SAFE_MA // ILIM_STEP_MA)
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, start_reg)
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_02, CHG_CNFG_02_CC_MASK, target_cc_reg)
+            self.bus.update_bits(
+                ADDR_PMIC,
+                REG_CHG_CNFG_00,
+                CHG_CNFG_00_CHG_EN | CHG_CNFG_00_BUCK_EN | CHG_CNFG_00_OTG | CHG_CNFG_00_BOOST,
+                CHG_CNFG_00_BUCK_EN | CHG_CNFG_00_CHG_EN,
+            )
+            cur_ilim_reg = start_reg
+        elif cur_cc_reg != target_cc_reg:
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_02, CHG_CNFG_02_CC_MASK, target_cc_reg)
+
+        # Soft-ramp input current limit upward with UVLO check
+        while cur_ilim_reg < target_ilim_reg:
+            next_reg = min(target_ilim_reg, cur_ilim_reg + 4)  # +100 mA
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, next_reg)
+            time.sleep(0.15)
+            d0 = self.bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_00)
+            chgin_d = (d0 >> 5) & 0x03
+            if chgin_d in (0, 1):
+                drop = 4 if chgin_d == 0 else RAMP_BACKOFF_STEPS
+                safe_reg = max(floor_reg, next_reg - drop)
+                self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, safe_reg)
+                self.aicl_ceiling_ma = safe_reg * ILIM_STEP_MA
+                self.last_backoff_ts = now
+                self.last_probe_ts = now
+                self.last_failed_probe_reg = None
+                log(
+                    f"AICL ramp limit hit at {next_reg * ILIM_STEP_MA} mA "
+                    f"({CHGIN_DTLS_NAMES.get(chgin_d)}); backed off to {self.aicl_ceiling_ma} mA"
+                )
+                cur_ilim_reg = safe_reg
+                break
+            cur_ilim_reg = next_reg
+
+        if cur_ilim_reg > target_ilim_reg:
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, target_ilim_reg)
+            cur_ilim_reg = target_ilim_reg
+
+        # Periodic upward probe every ~15s to reclaim current after transient sag / port reseat
+        if (
+            chg_on
+            and not warm
+            and snap["chgin_dtls"] == 3
+            and not reg_loop
+            and snap["chg_dtls"] in (0, 1, 2)
+            and cur_ilim_reg < type_max_ilim_reg
+            and (now - max(self.last_probe_ts, self.last_backoff_ts)) >= PROBE_INTERVAL_S
+        ):
+            step_regs = 2 if (usbin_mv - batt_mv) >= 350 else 1
+            probe_reg = min(type_max_ilim_reg, cur_ilim_reg + step_regs)
+            self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, probe_reg)
+            self.last_probe_ts = now
+            time.sleep(0.35)
+            d0 = self.bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_00)
+            d1 = self.bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_01)
+            d2 = self.bus.read_byte_data(ADDR_PMIC, REG_CHG_DTLS_02)
+            chgin_d = (d0 >> 5) & 0x03
+            chg_d = d1 & 0x0F
+            byp_d = d2 & 0x0F
+            new_usbin_mv = _read_int(USBIN_ADC) // 1000
+            if chgin_d == 3 and chg_d in (0, 1, 2) and (byp_d & BYP_DTLS_CHGIN_REG) == 0:
+                old_ma = cur_ilim_reg * ILIM_STEP_MA
+                cur_ilim_reg = probe_reg
+                self.last_failed_probe_reg = None
+                self.aicl_ceiling_ma = None if probe_reg >= type_max_ilim_reg else probe_reg * ILIM_STEP_MA
+                log(
+                    f"AICL probe up: {old_ma} -> {cur_ilim_reg * ILIM_STEP_MA} mA "
+                    f"(USBIN={new_usbin_mv}mV, Vbat={batt_mv}mV)"
+                )
+            else:
+                self.bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_09, CHG_CNFG_09_ILIM_MASK, cur_ilim_reg)
+                self.aicl_ceiling_ma = cur_ilim_reg * ILIM_STEP_MA
+                if self.last_failed_probe_reg != probe_reg:
+                    self.last_failed_probe_reg = probe_reg
+                    log(
+                        f"AICL probe rejected at {probe_reg * ILIM_STEP_MA} mA "
+                        f"({CHGIN_DTLS_NAMES.get(chgin_d)}, chg={chg_d}, byp={byp_d:#x}, "
+                        f"USBIN={new_usbin_mv}mV); holding {cur_ilim_reg * ILIM_STEP_MA} mA"
+                    )
+
+        ctype = CHGTYP_NAMES.get(snap["chgtyp"], str(snap["chgtyp"]))
+        self._emit_state(
+            ("charging", snap["chgtyp"], cur_ilim_reg, target_cc_reg, target_cv, warm),
+            f"charging active: type={ctype} ilim={cur_ilim_reg * ILIM_STEP_MA}mA "
+            f"cc={target_cc_reg * CC_STEP_MA}mA cv={'4.20V' if target_cv == CV_4200MV else '4.35V'}"
+            f"{' (warm cap)' if warm else ''}",
+        )
+        publish_state(read_snapshot(self.bus), self.sag_streak)
+
+
+def cmd_dump(bus: I2CBus) -> int:
+    muic_id, pmic_id1, pmic_id2 = verify_ids(bus)
+    print(f"bus={bus.path} muic_id={muic_id:#04x} pmic_id1={pmic_id1:#04x} pmic_id2={pmic_id2:#04x}")
+    mregs = list(range(0x00, 0x0F)) + [0x16]
+    print("MUIC 0x25:", " ".join(f"{r:#04x}={bus.read_byte_data(ADDR_MUIC, r):#04x}" for r in mregs))
+    tregs = [0x20, 0x21, 0x22, 0x23, 0x24, 0x26, 0x28, 0x2A, 0x2B, 0x2C]
+    print("PMIC 0x66 TOP:", " ".join(f"{r:#04x}={bus.read_byte_data(ADDR_PMIC, r):#04x}" for r in tregs))
+    cregs = list(range(0xB0, 0xC7))
+    print("PMIC 0x66 CHG:", " ".join(f"{r:#04x}={bus.read_byte_data(ADDR_PMIC, r):#04x}" for r in cregs))
+    return 0
+
+
+def cmd_status(bus: I2CBus) -> int:
+    muic_id, pmic_id1, pmic_id2 = verify_ids(bus)
+    s = read_snapshot(bus)
+    temp = read_batt_temp_decidegc()
+    ext = read_sysfs(EXTCON_STATE).replace("\n", " ")
+    usbin = read_sysfs(USBIN_ADC)
+    vsys = read_sysfs(VSYS_ADC)
+    cap = read_sysfs(BATT_DIR / "capacity")
+    vnow = read_sysfs(BATT_DIR / "voltage_now")
+    inow = read_sysfs(BATT_DIR / "current_now")
+    iavg = read_sysfs(BATT_DIR / "current_avg")
+    st = read_sysfs(BATT_DIR / "status")
+    print(f"bus={bus.path} muic_id={muic_id:#04x} pmic_id={pmic_id1:#04x}/{pmic_id2:#04x}")
+    print(
+        f"MUIC STATUS2={s['st2']:#04x} VBVOLT={s['vbvolt']} DXOVP={s['dxovp']} "
+        f"CHGDETRUN={s['chgdetrun']} CHGTYP={s['chgtyp']}({CHGTYP_NAMES.get(s['chgtyp'])})"
+    )
+    print(
+        f"CHG INT_OK={s['int_ok']:#04x}(CHGIN_OK={s['chgin_ok']}) "
+        f"DTLS_00={s['dtls0']:#04x}({CHGIN_DTLS_NAMES.get(s['chgin_dtls'])}) "
+        f"DTLS_01={s['dtls1']:#04x}(BAT={s['bat_dtls']},CHG={s['chg_dtls']}) "
+        f"DTLS_02={s['dtls2']:#04x}(BYP={s['byp_dtls']:#x})"
+    )
+    print(
+        f"CHG_CNFG 00={s['c00']:#04x}(BUCK={(s['c00']>>2)&1},CHG={s['c00']&1}) "
+        f"02={s['c02']:#04x}(CC={(s['c02']&0x3F)*CC_STEP_MA}mA) "
+        f"04={s['c04']:#04x} 06={s['c06']:#04x} "
+        f"09={s['c09']:#04x}(ILIM={(s['c09']&0x7F)*ILIM_STEP_MA}mA) "
+        f"12={s['c12']:#04x}(CHGINSEL={(s['c12']>>5)&1})"
+    )
+    ilim_ma = (s["c09"] & CHG_CNFG_09_ILIM_MASK) * ILIM_STEP_MA
+    try:
+        usbin_mv = round(int(usbin) / 1000)
+    except ValueError:
+        usbin_mv = 0
+    r_str = ""
+    if (s["vbvolt"] or s["chgin_ok"] or s["chgin_dtls"] == 3) and ilim_ma >= 300 and 3500 < usbin_mv < 5000:
+        r_mohm = round(((5000 - usbin_mv) / ilim_ma) * 1000)
+        r_str = f" | cable_R~{r_mohm}mOhm"
+    print(f"extcon0: {ext} | pm8916 USBIN={usbin} uV VSYS={vsys} uV{r_str}")
+    temp_s = f"{temp / 10:.1f}C" if temp is not None else "N/A"
+    print(
+        f"battery: cap={cap}% V={vnow} uV I_now={inow} uA I_avg={iavg} uA "
+        f"temp={temp_s} status={st} cpu={_read_cpu_governor()}@{_read_int(CPU_FREQ_PATH)//1000}MHz"
+    )
+    return 0
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    bus_path = find_bus_path()
+    with I2CBus(bus_path) as bus:
+        if cmd == "dump":
+            return cmd_dump(bus)
+        if cmd == "status":
+            return cmd_status(bus)
+        if cmd == "apply-once":
+            verify_ids(bus)
+            ctrl = ChargerController(bus)
+            ctrl.step()
+            return cmd_status(bus)
+        if cmd == "daemon":
+            muic_id, pmic_id1, pmic_id2 = verify_ids(bus)
+            log(f"started on {bus_path} (muic={muic_id:#04x}, pmic={pmic_id1:#04x}/{pmic_id2:#04x})")
+            stop = False
+
+            def _handle_sig(signum: int, _frame: object) -> None:
+                nonlocal stop
+                stop = True
+
+            signal.signal(signal.SIGTERM, _handle_sig)
+            signal.signal(signal.SIGINT, _handle_sig)
+            ctrl = ChargerController(bus)
+            try:
+                while not stop:
+                    try:
+                        ctrl.step()
+                    except OSError as exc:
+                        log(f"I2C error: {exc}")
+                    for _ in range(20):
+                        if stop:
+                            break
+                        time.sleep(0.1)
+            finally:
+                ctrl.restore_cpu_governor()
+            log("exiting cleanly")
+            return 0
+    print("Usage: tabs8-charger [status|dump|apply-once|daemon]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
