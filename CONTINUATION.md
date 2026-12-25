@@ -36,6 +36,7 @@ Convert the attached **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y`, `samsung
 - **Phase 9 (Wi-Fi SSH Resource Trim, `xwayland=false` & `foot` Terminal) — COMPLETE & VERIFIED:**
   - Disabled/masked non-SSH system & user services + XDG autostarts (`tuned`, `tuned-ppd`, `colord`, `q6voiced`, `avahi-daemon`, `apk-polkit-server`, duplicate `udiskie`, `chatty`, `pipewire`/`wireplumber`, `gvfs-mtp`/`udisks2`, unused `gsd-*`, global `mmsd-tng`/`cellbroadcastd` wants). **Kept** cloud accounts (`goa-*`, `gvfs-goa`), Bluetooth (`bluetoothd`, `obexd`), `iio-sensor-proxy`, `tabs8-charge-ui`, and `rmtfs` (`wcn3660b` Wi-Fi).
   - Set `xwayland=false` in [`device/phoc.ini`](device/phoc.ini) (takes effect on next session/reboot) and installed `foot` (`1.27.0`) configured via [`device/foot.ini`](device/foot.ini) (`term=xterm-256color`), pinned in `sm.puri.phosh favorites` (keeping `org.gnome.Console` as backup).
+  - **Post-reboot greeter fix:** Global `99-tabs8-power.gschema.override` setting `require-unlock=false` / `enable-animations=false` caused `phrog` (`uid=113`) to segfault in `libhandy` (`hdy_swipeable_emit_child_switched`) in a 35 s loop. Stripped `device/99-tabs8-power.gschema.override` back to safe power/idle defaults only (keeping personal UX tweaks in `user` `dconf`), restarted `greetd`, verified `phrog`/`phoc` stable with `0` coredumps and `0` failed units, and purged old crash dumps (`7.5G` free on `/`).
 
 ## Optional User Follow-Ups
 

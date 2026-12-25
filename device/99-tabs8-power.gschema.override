@@ -7,20 +7,3 @@ idle-dim=false
 
 [org.gnome.desktop.session]
 idle-delay=uint32 180
-
-[org.gnome.desktop.screensaver]
-lock-enabled=true
-lock-delay=uint32 900
-
-[sm.puri.phosh.lockscreen]
-require-unlock=false
-
-[org.gnome.desktop.interface]
-enable-animations=false
-toolkit-accessibility=false
-
-[sm.puri.phosh]
-osk-unfold-delay=0.5
-
-[sm.puri.phoc]
-scale-to-fit=true
