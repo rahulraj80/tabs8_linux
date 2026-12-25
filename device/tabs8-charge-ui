@@ -34,11 +34,13 @@ BL_FILE = pathlib.Path("/sys/class/backlight/1a98000.dsi.0/brightness")
 DPMS_FILE = pathlib.Path("/sys/class/drm/card0-DSI-1/dpms")
 INTERRUPTS_FILE = pathlib.Path("/proc/interrupts")
 
-IDLE_TIMEOUT_S = 20.0
-DISMISS_COOLDOWN_S = 25.0
+IDLE_TIMEOUT_S = 180.0
+DISMISS_COOLDOWN_S = 120.0
 LOOSE_GRACE_S = 5.0
+NOTIF_MIN_INTERVAL_S = 15.0
+TICK_INTERVAL_S = 4
 
-BREATHE_FLOOR = 1
+BREATHE_FLOOR = 15
 BREATHE_DARK_MS = 5000
 BREATHE_BRIGHT_MS = 1000
 BREATHE_INIT_BRIGHT_MS = 1500
@@ -290,7 +292,7 @@ class BacklightBreather:
         self.active = False
         self.phase = "idle"
         if was_active and self.saved_brightness is not None:
-            restore = max(40, self.saved_brightness)
+            restore = max(BREATHE_FLOOR, self.saved_brightness)
             write_backlight(restore)
             self.saved_brightness = None
 
@@ -515,6 +517,10 @@ class ChargeUIDaemon:
         self.inhibit_cookie: int | None = None
         self.last_irq_total = read_input_irq_total()
         self.last_activity = time.monotonic()
+        self.woke_for_session = False
+        self._last_notif_payload: tuple[str, str] | None = None
+        self._last_notif_ts = 0.0
+        self._last_notif_state_key: tuple[str, str] | None = None
 
         self.screensaver.connect("g-signal", self._on_ss_signal)
 
@@ -594,10 +600,20 @@ class ChargeUIDaemon:
         except GLib.Error:
             pass
 
+    def _is_dpms_on(self) -> bool:
+        try:
+            return DPMS_FILE.read_text().strip() == "On"
+        except OSError:
+            return True
+
     def _show_dark_screen(self, state: dict) -> None:
         self.overlay.update(state, reconnecting=False)
         if not self.overlay.visible:
-            self._wake_display()
+            if not self.woke_for_session:
+                self._wake_display()
+                self.woke_for_session = True
+            if not self._is_dpms_on():
+                return
             self.overlay.show()
             self.breather.start(refresh_cb=self._refresh_overlay_cb)
 
@@ -663,6 +679,9 @@ class ChargeUIDaemon:
             if not self.prev_active and self.unplugged_since is None:
                 haptic_click()
                 self.dismiss_until = 0.0
+                self.woke_for_session = False
+                self._last_notif_payload = None
+                self._last_notif_state_key = None
                 self._inhibit()
             elif self.unplugged_since is not None:
                 # Cable reconnected within grace window!
@@ -677,22 +696,32 @@ class ChargeUIDaemon:
             i_avg = int(state.get("current_avg_ma", 0))
             power_w = float(state.get("power_w", 0.0))
             usbin_mv = int(state.get("usbin_mv", 0))
+            chg_state_str = str(state.get("chg_state", "Charging"))
+            ctype_str = str(state.get("charger_type", "USB"))
             summary = f"⚡ {cap}% · {v_mv} mV · {i_ma:+} mA ({power_w:+.1f} W)"
             body = (
-                f"{state.get('chg_state', 'Charging')} ({state.get('charger_type', 'USB')}) · "
+                f"{chg_state_str} ({ctype_str}) · "
                 f"Avg {i_avg:+} mA · Limit {state.get('ilim_ma', 0)}/{state.get('cc_ma', 0)} mA\n"
                 f"USB {usbin_mv} mV ({state.get('chgin_dtls', '—')}) · "
                 f"{float(state.get('temp_c', 0.0)):.1f}°C · "
                 f"{state.get('health', 'Unknown')} ({state.get('cycles', 0)} cyc){eta_line}"
             )
-            self.notify_id = self._notify(summary, body, self.notify_id, True, 0)
-
+            state_key = (chg_state_str, ctype_str)
             idle_s = now - self.last_activity
             should_dark = (now >= self.dismiss_until) and (self.locked or idle_s >= IDLE_TIMEOUT_S)
             if should_dark:
                 self._show_dark_screen(state)
             elif self.overlay.visible:
                 self.overlay.update(state, reconnecting=False)
+
+            if not self.overlay.visible:
+                payload = (summary, body)
+                state_changed = state_key != self._last_notif_state_key
+                if state_changed or (payload != self._last_notif_payload and (now - self._last_notif_ts) >= NOTIF_MIN_INTERVAL_S):
+                    self.notify_id = self._notify(summary, body, self.notify_id, True, 0)
+                    self._last_notif_payload = payload
+                    self._last_notif_state_key = state_key
+                    self._last_notif_ts = now
         else:
             if self.prev_active:
                 if self.unplugged_since is None:
@@ -706,6 +735,9 @@ class ChargeUIDaemon:
                 self.prev_active = False
                 self.unplugged_since = None
                 self.dismiss_until = 0.0
+                self.woke_for_session = False
+                self._last_notif_payload = None
+                self._last_notif_state_key = None
                 haptic_click()
                 self._hide_dark_screen()
                 self._uninhibit()
@@ -741,7 +773,7 @@ def run_daemon() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     daemon._tick()
-    GLib.timeout_add_seconds(2, daemon._tick)
+    GLib.timeout_add_seconds(TICK_INTERVAL_S, daemon._tick)
     try:
         loop.run()
     finally:

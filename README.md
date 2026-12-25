@@ -18,14 +18,19 @@ Mainline Linux bring-up for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y
 - [`scripts/backup_device.py`](scripts/backup_device.py) — Tiered, SHA-256 verified ADB partition & userdata backup tool (streams directly to external storage with battery and free-space guards).
 - [`scripts/flash_from_twrp.py`](scripts/flash_from_twrp.py) — Streams sparse rootfs & `lk2nd` images over TWRP ADB with `dd` rehearsal and device-side read-back verification.
 
-## Device Charging & UI Stack
+## Device Charging, Performance & UI Stack
 
-- [`device/tabs8-charger`](device/tabs8-charger) — Userspace Maxim `MAX77849` charger & MUIC daemon (`I2C_SMBUS` ioctl, chip ID guard, BC1.2 detection retry, thermal limits, adaptive `25 mA` AICL with `10 s` sag hold and `15 s` upward probing up to `1800 mA` DCP, `cable_r_mohm` resistance telemetry, and automatic idle-charging `powersave` CPU governor at `200 MHz`).
+- [`device/tabs8-charger`](device/tabs8-charger) — Userspace Maxim `MAX77849` charger & MUIC daemon (`I2C_SMBUS` ioctl, chip ID guard, BC1.2 detection retry, thermal limits, adaptive `25 mA` AICL with `10 s` sag hold and `15 s` upward probing up to `1800 mA` DCP, `cable_r_mohm` resistance telemetry, `schedutil/rate_limit_us = 4000` guard, and `5 s` unplugged / `2 s` charging adaptive polling).
 - [`device/tabs8-charger.service`](device/tabs8-charger.service) — Systemd unit for `tabs8-charger daemon`.
-- [`device/tabs8-charge-ui`](device/tabs8-charge-ui) — Pinned lockscreen charging notification (`mV · mA (W)` + telemetry) and pure-black breathing Dark Charging Screen (`GtkLayerShell` overlay, `5 s` dark / `2 s` ramp in / `1 s` bright / `2 s` ramp out, `Mutter.DisplayConfig` wake, `/proc/interrupts` idle monitor, `5 s` loose-cable grace warning).
-- [`device/tabs8-charge-ui.service`](device/tabs8-charge-ui.service) — Systemd user unit for `tabs8-charge-ui daemon`.
+- [`device/tabs8-charge-ui`](device/tabs8-charge-ui) — Pinned lockscreen charging notification (throttled `≥ 15 s`, skipped when overlay active) and pure-black breathing Dark Charging Screen (`GtkLayerShell` overlay, `BREATHE_FLOOR=15`, `180 s` unlocked idle timeout, single auto-wake per plug-in, preserves dim user brightness).
+- [`device/tabs8-charge-ui.service`](device/tabs8-charge-ui.service) — Systemd user unit (`ConditionUser=!root`) for `tabs8-charge-ui daemon`.
+- [`device/tabs8-audio-cap.service`](device/tabs8-audio-cap.service) — Systemd user unit (`ConditionUser=!root`) enforcing `<= 65%` speaker cap on `tfa9895`.
 - [`device/tabs8-charge-screen.desktop`](device/tabs8-charge-screen.desktop) — Phosh app-grid launcher (`"Charging Screen"`).
 - [`device/90-tabs8-backlight.rules`](device/90-tabs8-backlight.rules) — Udev rule granting `video` group write access to backlight brightness for hardware breathing.
+- [`device/99-tabs8-schedutil.conf`](device/99-tabs8-schedutil.conf) — `tmpfiles.d` rule setting `schedutil/rate_limit_us = 4000` (fixing the `msm8916` `CPUFREQ_ETERNAL` `6.44 s` scaling lag default).
+- [`device/99-tabs8-power.gschema.override`](device/99-tabs8-power.gschema.override) — GSettings override for instant swipe wake (`lock-delay=900`, `require-unlock=false`), `enable-animations=false`, `toolkit-accessibility=false`, `osk-unfold-delay=0.5`, `scale-to-fit=true`, and `idle-dim=false`.
+- [`device/10-squeekboard.conf`](device/10-squeekboard.conf) — Drop-in override for `mobi.phosh.OSK.service` switching Phosh's OSK from Stevia to Squeekboard without breaking `phosh` package dependencies.
+- [`device/squeekboard/us.yaml`](device/squeekboard/us.yaml) & [`device/squeekboard/us_wide.yaml`](device/squeekboard/us_wide.yaml) — Custom portrait (`768 px`) and landscape (`1024 px`) tablet YAML layouts with dedicated number row, arrows, `Tab`/`Esc`/`Ctrl`/`Alt`, and zero accidental long-press special-character popovers.
 - [`device/i2c-dev.conf`](device/i2c-dev.conf) — `modules-load.d` config loading `i2c-dev` for `78b5000.i2c`.
 
 ## Kernel Patches

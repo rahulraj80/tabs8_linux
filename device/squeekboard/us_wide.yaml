@@ -1,0 +1,130 @@
+# TabS8 landscape tablet layout (1024x768) for Squeekboard
+# Dedicated number row, Tab, Esc, Ctrl, Alt, full arrow keys, zero long-press popovers.
+---
+outlines:
+    default:       { width: 80, height: 46 }
+    esc:           { width: 88, height: 46 }
+    bs:            { width: 136, height: 46 }
+    tab:           { width: 112, height: 46 }
+    ctrl:          { width: 132, height: 46 }
+    ret:           { width: 172, height: 46 }
+    shift:         { width: 144, height: 46 }
+    num-toggle:    { width: 128, height: 46 }
+    pref:          { width: 80, height: 46 }
+    alt:           { width: 96, height: 46 }
+    spaceline:     { width: 400, height: 46 }
+    arrow-left:    { width: 106, height: 46 }
+    arrow-mid:     { width: 107, height: 46 }
+    arrow-right:   { width: 107, height: 46 }
+    arrow-up:      { width: 80, height: 46 }
+
+views:
+    base:
+        - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
+        - "Tab q w e r t y u i o p --edge"
+        - "Ctrl a s d f g h j k l Return"
+        - "show_upper z x c v b n m , . Up /"
+        - "show_numbers preferences Alt space Left Down Right"
+    upper:
+        - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
+        - "Tab Q W E R T Y U I O P _-edge"
+        - "Ctrl A S D F G H J K L Return"
+        - "show_upper Z X C V B N M ; : Up ?"
+        - "show_numbers preferences Alt space Left Down Right"
+    numbers:
+        - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
+        - "Tab ( ) [ ] { } < > ! ? --edge"
+        - "show_symbols @ # $ % & - _ + = Return"
+        - "show_upper \" ' : ; , . \\ | $ Up /"
+        - "show_letters preferences Alt space Left Down Right"
+    symbols:
+        - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
+        - "Tab ` ~ ^ * = + ( ) [ ] \\-edge"
+        - "show_numbers_from_symbols ~ ` | ^ * { } [ ] Return"
+        - "show_upper < > : ; ! ? @ # $ Up /"
+        - "show_letters preferences Alt space Left Down Right"
+
+buttons:
+    Esc:
+        outline: "esc"
+        keysym: "Escape"
+        label: "Esc"
+    Tab:
+        outline: "tab"
+        keysym: "Tab"
+        label: "Tab"
+    --edge:
+        outline: "tab"
+        text: "-"
+    _-edge:
+        outline: "tab"
+        text: "_"
+    "\\-edge":
+        outline: "tab"
+        text: "\\"
+    Ctrl:
+        modifier: "Control"
+        outline: "ctrl"
+        label: "Ctrl"
+    Alt:
+        modifier: "Alt"
+        outline: "alt"
+        label: "Alt"
+    show_upper:
+        action:
+            locking:
+                lock_view: "upper"
+                unlock_view: "base"
+        outline: "shift"
+        icon: "key-shift"
+    BackSpace:
+        outline: "bs"
+        icon: "edit-clear-symbolic"
+        action: "erase"
+    preferences:
+        action: "show_prefs"
+        outline: "pref"
+        icon: "keyboard-mode-symbolic"
+    show_numbers:
+        action:
+            set_view: "numbers"
+        outline: "num-toggle"
+        label: "123"
+    show_numbers_from_symbols:
+        action:
+            set_view: "numbers"
+        outline: "ctrl"
+        label: "123"
+    show_letters:
+        action:
+            set_view: "base"
+        outline: "num-toggle"
+        label: "ABC"
+    show_symbols:
+        action:
+            set_view: "symbols"
+        outline: "ctrl"
+        label: "*/="
+    space:
+        outline: "spaceline"
+        text: " "
+    Up:
+        outline: "arrow-up"
+        keysym: "Up"
+        label: "↑"
+    Left:
+        outline: "arrow-left"
+        keysym: "Left"
+        label: "←"
+    Down:
+        outline: "arrow-mid"
+        keysym: "Down"
+        label: "↓"
+    Right:
+        outline: "arrow-right"
+        keysym: "Right"
+        label: "→"
+    Return:
+        outline: "ret"
+        icon: "key-enter"
+        keysym: "Return"

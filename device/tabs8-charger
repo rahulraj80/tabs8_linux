@@ -124,9 +124,10 @@ STATE_FILE = STATE_DIR / "state.json"
 
 CPU_GOV_PATH = pathlib.Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor")
 CPU_FREQ_PATH = pathlib.Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
-PROC_INTERRUPTS = pathlib.Path("/proc/interrupts")
-INPUT_IRQ_TOKENS = ("bt532", "pm8941_pwrkey", "pm8941_resin", "Volume Up", "Home", "Hall Effect Sensor")
-POWERSAVE_IDLE_S = 20.0
+SCHEDUTIL_RATE_LIMIT_PATH = pathlib.Path("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us")
+SCHEDUTIL_RATE_LIMIT_US = 4000
+UNPLUGGED_POLL_TICKS = 50  # 5.0s when unplugged
+CHARGING_POLL_TICKS = 20   # 2.0s while charging
 
 CHG_DTLS_STATES = {
     0: "Pre-Charge",
@@ -321,35 +322,28 @@ def _trigger_battery_uevent() -> None:
         pass
 
 
-def _read_input_irq_sum() -> int:
-    try:
-        text = PROC_INTERRUPTS.read_text()
-    except OSError:
-        return 0
-    total = 0
-    for line in text.splitlines():
-        if not any(tok in line for tok in INPUT_IRQ_TOKENS):
-            continue
-        for col in line.split()[1:]:
-            if not col.isdigit():
-                break
-            total += int(col)
-    return total
-
-
 def _read_cpu_governor() -> str:
     return read_sysfs(CPU_GOV_PATH, "unknown")
 
 
-def _set_cpu_governor(gov: str) -> bool:
-    if _read_cpu_governor() == gov:
-        return False
-    try:
-        CPU_GOV_PATH.write_text(gov + "\n")
-        return True
-    except OSError as exc:
-        log(f"CPU governor write error ({gov}): {exc}")
-        return False
+def ensure_fast_schedutil() -> None:
+    """Fix msm8916 CPUFREQ_ETERNAL default (6.44s schedutil rate_limit_us) for instant boost & drop."""
+    gov = _read_cpu_governor()
+    if gov == "powersave":
+        try:
+            CPU_GOV_PATH.write_text("schedutil\n")
+            gov = "schedutil"
+            log("CPU governor restored -> schedutil")
+        except OSError as exc:
+            log(f"CPU governor restore error: {exc}")
+    if gov == "schedutil":
+        cur = _read_int(SCHEDUTIL_RATE_LIMIT_PATH)
+        if cur > 10000:
+            try:
+                SCHEDUTIL_RATE_LIMIT_PATH.write_text(f"{SCHEDUTIL_RATE_LIMIT_US}\n")
+                log(f"schedutil rate_limit_us: {cur} -> {SCHEDUTIL_RATE_LIMIT_US} us")
+            except OSError as exc:
+                log(f"schedutil rate_limit_us write error: {exc}")
 
 
 _last_published_active: bool | None = None
@@ -450,48 +444,12 @@ class ChargerController:
         self.last_backoff_ts = 0.0
         self.last_failed_probe_reg: int | None = None
         self.last_state_key: tuple[object, ...] | None = None
-        self.saved_governor: str | None = None
-        self.powersave_active = False
-        self.last_irq_sum: int | None = None
-        self.last_input_ts = time.monotonic()
+        self.vbus_present = False
 
     def _emit_state(self, key: tuple[object, ...], msg: str) -> None:
         if key != self.last_state_key:
             self.last_state_key = key
             log(msg)
-
-    def update_cpu_governor(self, allow_powersave: bool) -> None:
-        irq_sum = _read_input_irq_sum()
-        now = time.monotonic()
-        if self.last_irq_sum is None or irq_sum != self.last_irq_sum:
-            self.last_irq_sum = irq_sum
-            self.last_input_ts = now
-        want_powersave = allow_powersave and ((now - self.last_input_ts) >= POWERSAVE_IDLE_S)
-        if want_powersave and not self.powersave_active:
-            cur = _read_cpu_governor()
-            if cur not in ("unknown", "powersave"):
-                self.saved_governor = cur
-            if _set_cpu_governor("powersave"):
-                self.powersave_active = True
-                log(
-                    f"CPU governor -> powersave "
-                    f"(charging idle >= {int(POWERSAVE_IDLE_S)}s, saved={self.saved_governor or 'schedutil'})"
-                )
-            elif cur == "powersave":
-                self.powersave_active = True
-        elif not want_powersave and self.powersave_active:
-            restore = self.saved_governor or "schedutil"
-            _set_cpu_governor(restore)
-            self.powersave_active = False
-            reason = "charging inactive" if not allow_powersave else "user input active"
-            log(f"CPU governor -> {restore} ({reason})")
-
-    def restore_cpu_governor(self) -> None:
-        if self.powersave_active:
-            restore = self.saved_governor or "schedutil"
-            _set_cpu_governor(restore)
-            self.powersave_active = False
-            log(f"CPU governor -> {restore} (daemon exit)")
 
     def _reset_session(self) -> None:
         self.retried_bc12 = False
@@ -505,8 +463,7 @@ class ChargerController:
         snap = read_snapshot(self.bus)
         temp = read_batt_temp_decidegc()
         vbus_present = bool(snap["vbvolt"] or snap["chgin_ok"] or snap["chgin_dtls"] == 3)
-        thermal_ok = (temp is None) or (0 <= temp < 550)
-        self.update_cpu_governor(vbus_present and snap["chgin_dtls"] != 2 and thermal_ok)
+        self.vbus_present = vbus_present
 
         if not vbus_present:
             if (snap["c00"] & CHG_CNFG_00_CHG_EN) or (snap["c02"] & CHG_CNFG_02_CC_MASK):
@@ -819,19 +776,18 @@ def main() -> int:
 
             signal.signal(signal.SIGTERM, _handle_sig)
             signal.signal(signal.SIGINT, _handle_sig)
+            ensure_fast_schedutil()
             ctrl = ChargerController(bus)
-            try:
-                while not stop:
-                    try:
-                        ctrl.step()
-                    except OSError as exc:
-                        log(f"I2C error: {exc}")
-                    for _ in range(20):
-                        if stop:
-                            break
-                        time.sleep(0.1)
-            finally:
-                ctrl.restore_cpu_governor()
+            while not stop:
+                try:
+                    ctrl.step()
+                except OSError as exc:
+                    log(f"I2C error: {exc}")
+                ticks = CHARGING_POLL_TICKS if ctrl.vbus_present else UNPLUGGED_POLL_TICKS
+                for _ in range(ticks):
+                    if stop:
+                        break
+                    time.sleep(0.1)
             log("exiting cleanly")
             return 0
     print("Usage: tabs8-charger [status|dump|apply-once|daemon]", file=sys.stderr)

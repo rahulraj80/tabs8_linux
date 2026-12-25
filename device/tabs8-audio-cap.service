@@ -1,0 +1,11 @@
+[Unit]
+Description=Enforce 65% speaker volume cap for SM-T355Y tfa9895
+ConditionUser=!root
+After=graphical-session.target sound.target pulseaudio.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tabs8-audio-cap.sh
+
+[Install]
+WantedBy=default.target

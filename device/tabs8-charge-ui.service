@@ -1,5 +1,6 @@
 [Unit]
 Description=TabS8 Charging Lockscreen Notification & Dark Screen Overlay
+ConditionUser=!root
 After=graphical-session.target
 PartOf=graphical-session.target
 
