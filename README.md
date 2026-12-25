@@ -29,8 +29,7 @@ Mainline Linux bring-up for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y
 - [`device/90-tabs8-backlight.rules`](device/90-tabs8-backlight.rules) — Udev rule granting `video` group write access to backlight brightness for hardware breathing.
 - [`device/99-tabs8-schedutil.conf`](device/99-tabs8-schedutil.conf) — `tmpfiles.d` rule setting `schedutil/rate_limit_us = 4000` (fixing the `msm8916` `CPUFREQ_ETERNAL` `6.44 s` scaling lag default).
 - [`device/99-tabs8-power.gschema.override`](device/99-tabs8-power.gschema.override) — GSettings override for instant swipe wake (`lock-delay=900`, `require-unlock=false`), `enable-animations=false`, `toolkit-accessibility=false`, `osk-unfold-delay=0.5`, `scale-to-fit=true`, and `idle-dim=false`.
-- [`device/10-squeekboard.conf`](device/10-squeekboard.conf) — Drop-in override for `mobi.phosh.OSK.service` switching Phosh's OSK from Stevia to Squeekboard without breaking `phosh` package dependencies.
-- [`device/squeekboard/us.yaml`](device/squeekboard/us.yaml) & [`device/squeekboard/us_wide.yaml`](device/squeekboard/us_wide.yaml) — Custom portrait (`768 px`) and landscape (`1024 px`) tablet YAML layouts with dedicated number row, arrows, `Tab`/`Esc`/`Ctrl`/`Alt`, and zero accidental long-press special-character popovers.
+- [`device/squeekboard/`](device/squeekboard/) — SSH-optimized ASCII-only Squeekboard YAML layouts (`us.yaml`, `us_wide.yaml`, `terminal/us.yaml`, `terminal/us_wide.yaml`) with dedicated `1–0` number row, `Esc`/`Tab`/`Ctrl`/`Alt`/`|`/`/`/`-`/`~`/arrows, no globe key on main rows, and zero accidental long-press special-character popovers (`squeekboard-systemd` replaces Stevia natively).
 - [`device/i2c-dev.conf`](device/i2c-dev.conf) — `modules-load.d` config loading `i2c-dev` for `78b5000.i2c`.
 
 ## Kernel Patches

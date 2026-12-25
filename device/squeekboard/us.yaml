@@ -1,14 +1,18 @@
 # TabS8 portrait tablet layout (768x1024) for Squeekboard
-# Dedicated number row, arrow keys, zero long-press special-character popovers.
+# ASCII-only, dedicated number row, arrows, no globe key on main rows,
+# zero accidental long-press special-character popovers.
 ---
 outlines:
     default:       { width: 76.8, height: 48 }
     change-view:   { width: 115.2, height: 48 }
     change-view-2: { width: 96, height: 48 }
     pref:          { width: 64, height: 48 }
-    punct:         { width: 60, height: 48 }
-    arrow:         { width: 70, height: 48 }
-    spaceline:     { width: 236, height: 48 }
+    punct:         { width: 64, height: 48 }
+    punct-num:     { width: 60, height: 48 }
+    arrow:         { width: 68, height: 48 }
+    arrow-num:     { width: 70, height: 48 }
+    spaceline:     { width: 296, height: 48 }
+    spaceline-num: { width: 236, height: 48 }
     special-2:     { width: 115.2, height: 48 }
     special-3:     { width: 112, height: 48 }
 
@@ -18,23 +22,23 @@ views:
         - "q w e r t y u i o p"
         - "a s d f g h j k l"
         - "show_upper z x c v b n m BackSpace"
-        - "show_numbers preferences , space . Left Right Return"
+        - "show_numbers , space . Left Right Return"
     upper:
         - "1 2 3 4 5 6 7 8 9 0"
         - "Q W E R T Y U I O P"
         - "A S D F G H J K L"
         - "show_upper Z X C V B N M BackSpace"
-        - "show_numbers preferences , space . Left Right Return"
+        - "show_numbers , space . Left Right Return"
     numbers:
         - "1 2 3 4 5 6 7 8 9 0"
-        - "@ # $ % & - _ + ( )"
-        - "show_symbols comma-w \" ' : ; ! ? BackSpace"
-        - "show_letters preferences / space . Left Right Return"
+        - "@ # $ % & - _ + = /"
+        - "show_symbols ( ) [ ] { } : BackSpace"
+        - "show_letters preferences apostrophe space-num quote Left-num Right-num Return"
     symbols:
-        - "~ ` | ^ * { } [ ] \\"
-        - "< > = - _ + : ; \" '"
-        - "show_numbers_from_symbols ! ? @ # $ % & BackSpace"
-        - "show_letters preferences / space . Left Right Return"
+        - "~ ` | \\ ^ * ! ? < >"
+        - "; : apostrophe-s quote-s comma-s dot-s slash-s - _ +"
+        - "show_numbers_from_symbols ( ) [ ] { } = BackSpace"
+        - "show_letters preferences slash-num space-num dot-num Left-num Right-num Return"
 
 buttons:
     show_upper:
@@ -74,15 +78,40 @@ buttons:
         label: "*/="
     ",":
         outline: "punct"
-    comma-w:
-        outline: "default"
-        text: ","
     ".":
         outline: "punct"
-    "/":
-        outline: "punct"
+    apostrophe:
+        outline: "punct-num"
+        text: "'"
+    quote:
+        outline: "punct-num"
+        text: '"'
+    slash-num:
+        outline: "punct-num"
+        text: "/"
+    dot-num:
+        outline: "punct-num"
+        text: "."
+    apostrophe-s:
+        outline: "default"
+        text: "'"
+    quote-s:
+        outline: "default"
+        text: '"'
+    comma-s:
+        outline: "default"
+        text: ","
+    dot-s:
+        outline: "default"
+        text: "."
+    slash-s:
+        outline: "default"
+        text: "/"
     space:
         outline: "spaceline"
+        text: " "
+    space-num:
+        outline: "spaceline-num"
         text: " "
     Left:
         outline: "arrow"
@@ -90,6 +119,14 @@ buttons:
         label: "←"
     Right:
         outline: "arrow"
+        keysym: "Right"
+        label: "→"
+    Left-num:
+        outline: "arrow-num"
+        keysym: "Left"
+        label: "←"
+    Right-num:
+        outline: "arrow-num"
         keysym: "Right"
         label: "→"
     Return:

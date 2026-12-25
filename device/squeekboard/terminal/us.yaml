@@ -1,0 +1,183 @@
+# TabS8 portrait terminal/SSH layout (768x1024) for Squeekboard
+# Optimized for SSH, tmux, and CLI: top row Esc/Tab/Ctrl/Alt/|/-/~/Up/Down,
+# dedicated 1-0 number row, ASCII-only symbols, zero long-press popovers.
+---
+outlines:
+    small:         { width: 76.8, height: 38 }
+    num:           { width: 76.8, height: 44 }
+    default:       { width: 76.8, height: 46 }
+    change-view:   { width: 115.2, height: 46 }
+    change-view-2: { width: 96, height: 46 }
+    punct:         { width: 64, height: 46 }
+    arrow:         { width: 68, height: 46 }
+    spaceline:     { width: 296, height: 46 }
+    special-2:     { width: 115.2, height: 46 }
+    special-3:     { width: 112, height: 46 }
+
+views:
+    base:
+        - "Esc Tab Ctrl Alt pipe slash dash tilde Up Down"
+        - "1 2 3 4 5 6 7 8 9 0"
+        - "q w e r t y u i o p"
+        - "a s d f g h j k l"
+        - "show_upper z x c v b n m BackSpace"
+        - "show_numbers _ space . Left Right Return"
+    upper:
+        - "Esc Tab Ctrl Alt Home End PageUp PageDown Up Down"
+        - "1 2 3 4 5 6 7 8 9 0"
+        - "Q W E R T Y U I O P"
+        - "A S D F G H J K L"
+        - "show_upper Z X C V B N M BackSpace"
+        - "show_numbers _ space . Left Right Return"
+    numbers:
+        - "Esc Tab Ctrl Alt Home End PageUp PageDown Up Down"
+        - "@ # $ % & ( ) [ ] {"
+        - "~ ` \\ ^ * ! ? < > }"
+        - "; : ' \" comma-d dot-d + - us-d ="
+        - "show_symbols / ( ) [ ] { } BackSpace"
+        - "show_letters _ space . Left Right Return"
+    symbols:
+        - "Esc Tab Ctrl Alt Home End PageUp PageDown Up Down"
+        - "F1 F2 F3 F4 F5 F6 F7 F8 F9 F10"
+        - "F11 F12 Del Ins pipe-d slash-d dash-d tilde-d us-d ="
+        - "@ # $ % & ^ * ! ?: +"
+        - "show_numbers_from_symbols < > : ; ' \" comma-d BackSpace"
+        - "show_letters _ space . Left Right Return"
+
+buttons:
+    Esc:
+        outline: "small"
+        keysym: "Escape"
+        label: "Esc"
+    Tab:
+        outline: "small"
+        keysym: "Tab"
+        label: "Tab"
+    Ctrl:
+        outline: "small"
+        modifier: "Control"
+        label: "Ctrl"
+    Alt:
+        outline: "small"
+        modifier: "Alt"
+        label: "Alt"
+    Home:
+        outline: "small"
+        keysym: "Home"
+        label: "Hm"
+    End:
+        outline: "small"
+        keysym: "End"
+        label: "End"
+    PageUp:
+        outline: "small"
+        keysym: "Page_Up"
+        label: "PgU"
+    PageDown:
+        outline: "small"
+        keysym: "Page_Down"
+        label: "PgD"
+    Up:
+        outline: "small"
+        keysym: "Up"
+        label: "↑"
+    Down:
+        outline: "small"
+        keysym: "Down"
+        label: "↓"
+    pipe:
+        outline: "small"
+        text: "|"
+    slash:
+        outline: "small"
+        text: "/"
+    dash:
+        outline: "small"
+        text: "-"
+    tilde:
+        outline: "small"
+        text: "~"
+    pipe-d:  { outline: "default", text: "|" }
+    slash-d: { outline: "default", text: "/" }
+    dash-d:  { outline: "default", text: "-" }
+    tilde-d: { outline: "default", text: "~" }
+    comma-d: { outline: "default", text: "," }
+    dot-d:   { outline: "default", text: "." }
+    us-d:    { outline: "default", text: "_" }
+    "1": { outline: "num", text: "1" }
+    "2": { outline: "num", text: "2" }
+    "3": { outline: "num", text: "3" }
+    "4": { outline: "num", text: "4" }
+    "5": { outline: "num", text: "5" }
+    "6": { outline: "num", text: "6" }
+    "7": { outline: "num", text: "7" }
+    "8": { outline: "num", text: "8" }
+    "9": { outline: "num", text: "9" }
+    "0": { outline: "num", text: "0" }
+    F1:  { outline: "default", keysym: "F1",  label: "F1" }
+    F2:  { outline: "default", keysym: "F2",  label: "F2" }
+    F3:  { outline: "default", keysym: "F3",  label: "F3" }
+    F4:  { outline: "default", keysym: "F4",  label: "F4" }
+    F5:  { outline: "default", keysym: "F5",  label: "F5" }
+    F6:  { outline: "default", keysym: "F6",  label: "F6" }
+    F7:  { outline: "default", keysym: "F7",  label: "F7" }
+    F8:  { outline: "default", keysym: "F8",  label: "F8" }
+    F9:  { outline: "default", keysym: "F9",  label: "F9" }
+    F10: { outline: "default", keysym: "F10", label: "F10" }
+    F11: { outline: "default", keysym: "F11", label: "F11" }
+    F12: { outline: "default", keysym: "F12", label: "F12" }
+    Del: { outline: "default", keysym: "Delete", label: "Del" }
+    Ins: { outline: "default", keysym: "Insert", label: "Ins" }
+    "?:": { outline: "default", text: "?" }
+    show_upper:
+        action:
+            locking:
+                lock_view: "upper"
+                unlock_view: "base"
+        outline: "change-view"
+        icon: "key-shift"
+    BackSpace:
+        outline: "special-2"
+        icon: "edit-clear-symbolic"
+        action: "erase"
+    show_numbers:
+        action:
+            set_view: "numbers"
+        outline: "change-view-2"
+        label: "123"
+    show_numbers_from_symbols:
+        action:
+            set_view: "numbers"
+        outline: "change-view"
+        label: "123"
+    show_letters:
+        action:
+            set_view: "base"
+        outline: "change-view-2"
+        label: "ABC"
+    show_symbols:
+        action:
+            set_view: "symbols"
+        outline: "change-view"
+        label: "F1-12"
+    "_":
+        outline: "punct"
+        text: "_"
+    ".":
+        outline: "punct"
+        text: "."
+    space:
+        outline: "spaceline"
+        text: " "
+    Left:
+        outline: "arrow"
+        keysym: "Left"
+        label: "←"
+    Right:
+        outline: "arrow"
+        keysym: "Right"
+        label: "→"
+    Return:
+        outline: "special-3"
+        icon: "key-enter"
+        keysym: "Return"

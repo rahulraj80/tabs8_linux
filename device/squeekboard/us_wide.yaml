@@ -1,5 +1,5 @@
 # TabS8 landscape tablet layout (1024x768) for Squeekboard
-# Dedicated number row, Tab, Esc, Ctrl, Alt, full arrow keys, zero long-press popovers.
+# ASCII-only, dedicated number row, Esc/Tab/Ctrl/Alt, arrows, no globe key on main rows.
 ---
 outlines:
     default:       { width: 80, height: 46 }
@@ -12,7 +12,8 @@ outlines:
     num-toggle:    { width: 128, height: 46 }
     pref:          { width: 80, height: 46 }
     alt:           { width: 96, height: 46 }
-    spaceline:     { width: 400, height: 46 }
+    spaceline:     { width: 480, height: 46 }
+    spaceline-num: { width: 400, height: 46 }
     arrow-left:    { width: 106, height: 46 }
     arrow-mid:     { width: 107, height: 46 }
     arrow-right:   { width: 107, height: 46 }
@@ -24,25 +25,25 @@ views:
         - "Tab q w e r t y u i o p --edge"
         - "Ctrl a s d f g h j k l Return"
         - "show_upper z x c v b n m , . Up /"
-        - "show_numbers preferences Alt space Left Down Right"
+        - "show_numbers Alt space Left Down Right"
     upper:
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab Q W E R T Y U I O P _-edge"
         - "Ctrl A S D F G H J K L Return"
         - "show_upper Z X C V B N M ; : Up ?"
-        - "show_numbers preferences Alt space Left Down Right"
+        - "show_numbers Alt space Left Down Right"
     numbers:
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab ( ) [ ] { } < > ! ? --edge"
         - "show_symbols @ # $ % & - _ + = Return"
         - "show_upper \" ' : ; , . \\ | $ Up /"
-        - "show_letters preferences Alt space Left Down Right"
+        - "show_letters preferences Alt space-num Left Down Right"
     symbols:
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab ` ~ ^ * = + ( ) [ ] \\-edge"
         - "show_numbers_from_symbols ~ ` | ^ * { } [ ] Return"
         - "show_upper < > : ; ! ? @ # $ Up /"
-        - "show_letters preferences Alt space Left Down Right"
+        - "show_letters preferences Alt space-num Left Down Right"
 
 buttons:
     Esc:
@@ -107,6 +108,9 @@ buttons:
         label: "*/="
     space:
         outline: "spaceline"
+        text: " "
+    space-num:
+        outline: "spaceline-num"
         text: " "
     Up:
         outline: "arrow-up"
