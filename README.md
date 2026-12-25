@@ -32,6 +32,7 @@ Mainline Linux bring-up for the **Samsung Galaxy Tab A 8.0 (2015) LTE (`SM-T355Y
 - [`device/squeekboard/`](device/squeekboard/) — SSH-optimized ASCII-only Squeekboard YAML layouts (`us.yaml`, `us_wide.yaml`, `terminal/us.yaml`, `terminal/us_wide.yaml`) with dedicated `1–0` number row, `Esc`/`Tab`/`Ctrl`/`Alt`/`|`/`/`/`-`/`~`/arrows, no globe key on main rows, and zero accidental long-press special-character popovers (`squeekboard-systemd` replaces Stevia natively).
 - [`device/phoc.ini`](device/phoc.ini) — Wayland compositor config with `xwayland=false` for pure-Wayland RAM/battery savings.
 - [`device/foot.ini`](device/foot.ini) — Lightweight Wayland terminal (`foot`) config for SSH/`tmux` (`term=xterm-256color`, `Adwaita Mono:size=12`, dark high-contrast palette, 5,000-line scrollback).
+- [`device/sakura.conf`](device/sakura.conf) — Lightweight GTK3/Wayland tabbed terminal (`sakura`) config for multi-server remote `tmux` sessions without nesting `tmux` (dark theme, `Adwaita Mono 12`, always-visible top tab bar, close buttons, no scrollbar, 5,000-line scrollback).
 - [`device/i2c-dev.conf`](device/i2c-dev.conf) — `modules-load.d` config loading `i2c-dev` for `78b5000.i2c`.
 
 ## Kernel Patches
