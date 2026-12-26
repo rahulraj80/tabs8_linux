@@ -15,18 +15,40 @@ import json
 import os
 import pathlib
 import signal
+import subprocess
 import sys
 import time
 
 I2C_SLAVE = 0x0703
+I2C_SLAVE_FORCE = 0x0706
 I2C_SMBUS = 0x0720
 I2C_SMBUS_READ = 1
 I2C_SMBUS_WRITE = 0
 I2C_SMBUS_BYTE_DATA = 2
+I2C_SMBUS_WORD_DATA = 3
 
 BUS_MATCH = "78b5000.i2c"
+FG_BUS_MATCH = "78b8000.i2c"
 ADDR_MUIC = 0x25
 ADDR_PMIC = 0x66
+ADDR_FG = 0x36
+
+# MAX17047 fuel-gauge registers (78b8000.i2c, 0x36)
+FG_REG_REPCAP = 0x05
+FG_REG_REPSOC = 0x06
+FG_REG_MIXCAP = 0x0F
+FG_REG_FULLCAP = 0x10
+FG_REG_ICHGTERM = 0x1E
+FG_REG_VERSION = 0x21
+FG_REG_FULLCAPNOM = 0x23
+FG_EXPECTED_VERSION = 0x00AC
+FG_ICHGTERM_60MA = 0x0180  # 384 * 0.15625mA = 60mA (< MAX77849 TO_ITH 100mA)
+FG_GUARD_INTERVAL_S = 60.0
+
+# Low-voltage over-discharge protection (prevent Android-avoided 2.46V drain)
+LOW_BATT_SHUTDOWN_MV = 3350
+LOW_BATT_CRIT_MV = 3200
+LOW_BATT_STREAK_LIMIT = 5
 
 # Expected chip IDs
 MUIC_EXPECTED_ID = 0x9D
@@ -113,8 +135,8 @@ CHGIN_DTLS_NAMES = {
 }
 
 CHGTYP_TARGETS_MA = {
-    3: (1800, 1800),  # DCP
-    6: (1800, 1800),  # SPECIAL_2A
+    3: (1800, 1200),  # DCP (ILIM headroom, Samsung gt58 CC=1200mA)
+    6: (1800, 1200),  # SPECIAL_2A
     2: (1200, 1400),  # CDP
     5: (1000, 1000),  # 1A
     1: (500, 500),    # USB SDP
@@ -165,7 +187,7 @@ class SmbusIoctlData(ctypes.Structure):
     ]
 
 
-def find_bus_path() -> str:
+def find_bus_path(match: str = BUS_MATCH) -> str:
     for entry in sorted(pathlib.Path("/sys/bus/i2c/devices").glob("i2c-*")):
         candidates = [entry, entry / "device"]
         for cand in candidates:
@@ -175,10 +197,10 @@ def find_bus_path() -> str:
                 target = os.path.realpath(cand)
             except OSError:
                 continue
-            if BUS_MATCH in target:
+            if match in target:
                 bus_num = entry.name.split("-", 1)[1]
                 return f"/dev/i2c-{bus_num}"
-    raise RuntimeError(f"Could not locate I2C bus for {BUS_MATCH}")
+    raise RuntimeError(f"Could not locate I2C bus for {match}")
 
 
 class I2CBus:
@@ -350,6 +372,71 @@ def _trigger_battery_uevent() -> None:
         pass
 
 
+def guard_fuelgauge() -> None:
+    """Keep MAX17047 ICHGTerm below charger TO_ITH and recover corrupted FullCAP."""
+    fg_bus_path = find_bus_path(FG_BUS_MATCH)
+    fd = os.open(fg_bus_path, os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE_FORCE, ADDR_FG)
+
+        def rw(reg: int) -> int:
+            data = SmbusData()
+            args = SmbusIoctlData(
+                read_write=I2C_SMBUS_READ,
+                command=reg & 0xFF,
+                size=I2C_SMBUS_WORD_DATA,
+                data=ctypes.pointer(data),
+            )
+            fcntl.ioctl(fd, I2C_SMBUS, args)
+            return int(data.word)
+
+        def ww(reg: int, val: int) -> None:
+            data = SmbusData()
+            data.word = val & 0xFFFF
+            args = SmbusIoctlData(
+                read_write=I2C_SMBUS_WRITE,
+                command=reg & 0xFF,
+                size=I2C_SMBUS_WORD_DATA,
+                data=ctypes.pointer(data),
+            )
+            fcntl.ioctl(fd, I2C_SMBUS, args)
+
+        ver = rw(FG_REG_VERSION)
+        if ver != FG_EXPECTED_VERSION:
+            log(f"MAX17047 version mismatch: {ver:#06x} (exp {FG_EXPECTED_VERSION:#06x}); skipping guard")
+            return
+
+        changed = False
+        if rw(FG_REG_ICHGTERM) != FG_ICHGTERM_60MA:
+            ww(FG_REG_ICHGTERM, FG_ICHGTERM_60MA)
+            log(f"MAX17047 ICHGTerm -> 60mA ({FG_ICHGTERM_60MA:#06x})")
+            changed = True
+
+        fullcap = rw(FG_REG_FULLCAP)
+        fullcap_nom = rw(FG_REG_FULLCAPNOM)
+        repcap = rw(FG_REG_REPCAP)
+        mixcap = rw(FG_REG_MIXCAP)
+
+        if fullcap_nom >= 4000 and fullcap < int(fullcap_nom * 0.70):
+            ww(FG_REG_FULLCAP, fullcap_nom)
+            detail = ""
+            if 0 < mixcap < int(fullcap_nom * 0.90) and abs(repcap - fullcap) <= 40:
+                repsoc = int(round((mixcap / fullcap_nom) * 25600))
+                ww(FG_REG_REPCAP, mixcap)
+                ww(FG_REG_REPSOC, repsoc)
+                detail = f", RepCap -> {mixcap * 0.5:.1f} mAh, RepSOC -> {repsoc / 256.0:.1f}%"
+            log(
+                f"restored corrupted MAX17047 FullCAP: {fullcap * 0.5:.1f} -> "
+                f"{fullcap_nom * 0.5:.1f} mAh{detail}"
+            )
+            changed = True
+
+        if changed:
+            _trigger_battery_uevent()
+    finally:
+        os.close(fd)
+
+
 def _read_cpu_governor() -> str:
     return read_sysfs(CPU_GOV_PATH, "unknown")
 
@@ -488,6 +575,8 @@ class ChargerController:
         self.last_failed_probe_reg: int | None = None
         self.last_state_key: tuple[object, ...] | None = None
         self.vbus_present = False
+        self.low_batt_streak = 0
+        self.shutdown_triggered = False
 
     def _emit_state(self, key: tuple[object, ...], msg: str) -> None:
         if key != self.last_state_key:
@@ -513,6 +602,20 @@ class ChargerController:
             if (snap["c00"] & CHG_CNFG_00_CHG_EN) or (snap["c02"] & CHG_CNFG_02_CC_MASK):
                 set_chg_disabled(self.bus)
             self._reset_session()
+            batt_mv = _read_int(BATT_DIR / "voltage_now") // 1000
+            if 2000 < batt_mv <= LOW_BATT_CRIT_MV:
+                self.low_batt_streak += 3
+            elif 2000 < batt_mv <= LOW_BATT_SHUTDOWN_MV:
+                self.low_batt_streak += 1
+            else:
+                self.low_batt_streak = 0
+            if self.low_batt_streak >= LOW_BATT_STREAK_LIMIT and not self.shutdown_triggered:
+                self.shutdown_triggered = True
+                log(
+                    f"CRITICAL: battery voltage {batt_mv}mV <= {LOW_BATT_SHUTDOWN_MV}mV; "
+                    f"powering off to protect cell"
+                )
+                subprocess.Popen(["systemctl", "poweroff"])
             self._emit_state(
                 ("unplugged", snap["chgin_dtls"], snap["vbvolt"]),
                 f"unplugged/no-VBUS (VBVOLT={snap['vbvolt']} CHGIN_OK={snap['chgin_ok']} "
@@ -521,6 +624,8 @@ class ChargerController:
             )
             publish_state(read_snapshot(self.bus), self.sag_streak)
             return
+
+        self.low_batt_streak = 0
 
         if snap["chgin_dtls"] == 2:
             set_chg_disabled(self.bus)
@@ -838,6 +943,10 @@ def main() -> int:
         if cmd == "apply-once":
             verify_ids(bus)
             init_charger_regs(bus)
+            try:
+                guard_fuelgauge()
+            except (OSError, RuntimeError) as exc:
+                log(f"MAX17047 guard error: {exc}")
             ctrl = ChargerController(bus)
             ctrl.step()
             return cmd_status(bus)
@@ -845,6 +954,11 @@ def main() -> int:
             muic_id, pmic_id1, pmic_id2 = verify_ids(bus)
             log(f"started on {bus_path} (muic={muic_id:#04x}, pmic={pmic_id1:#04x}/{pmic_id2:#04x})")
             init_charger_regs(bus)
+            try:
+                guard_fuelgauge()
+            except (OSError, RuntimeError) as exc:
+                log(f"MAX17047 guard error: {exc}")
+            last_fg_guard = time.monotonic()
             stop = False
 
             def _handle_sig(signum: int, _frame: object) -> None:
@@ -858,6 +972,13 @@ def main() -> int:
             while not stop:
                 try:
                     ctrl.step()
+                    now = time.monotonic()
+                    if (now - last_fg_guard) >= FG_GUARD_INTERVAL_S:
+                        last_fg_guard = now
+                        try:
+                            guard_fuelgauge()
+                        except (OSError, RuntimeError) as exc:
+                            log(f"MAX17047 guard error: {exc}")
                 except OSError as exc:
                     log(f"I2C error: {exc}")
                 ticks = CHARGING_POLL_TICKS if ctrl.vbus_present else UNPLUGGED_POLL_TICKS
