@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pathlib
 import signal
 import subprocess
@@ -115,11 +116,33 @@ eventbox.charge-root,
     font-size: 17px;
     font-weight: 600;
 }
-.charge-hint {
-    color: #555555;
-    font-size: 14px;
+.charge-min-btn {
+    background-color: #161616;
+    background-image: none;
+    border: 1px solid #3A3A3A;
+    border-radius: 999px;
+    color: #E5E7EB;
+    font-size: 16px;
+    font-weight: 600;
+    padding: 12px 28px;
+    box-shadow: none;
+    text-shadow: none;
+}
+.charge-min-btn:hover,
+.charge-min-btn:active {
+    background-color: #262626;
+    border-color: #6B7280;
 }
 """
+
+
+def log(msg: str) -> None:
+    print(f"[tabs8-charge-ui] {msg}", flush=True)
+
+
+def pid_file_path() -> pathlib.Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return pathlib.Path(runtime_dir) / "tabs8-charge-ui.pid"
 
 
 def load_state() -> dict | None:
@@ -231,6 +254,14 @@ class BacklightBreather:
         self.phase = "hold"
         write_backlight(self.peak)
 
+    def pulse_bright(self, ms: int = 3000) -> None:
+        if not self.active:
+            return
+        self._cancel_timer()
+        self.phase = "bright"
+        write_backlight(self.peak)
+        self._schedule(ms, self._begin_ramp_out)
+
     def resume_breathing(self) -> None:
         if self.active and self.phase == "hold":
             self.phase = "bright"
@@ -298,8 +329,14 @@ class BacklightBreather:
 
 
 class DarkChargeOverlay:
-    def __init__(self, on_dismiss=None) -> None:
-        self.on_dismiss = on_dismiss
+    def __init__(
+        self,
+        on_minimize=None,
+        on_tap_bg=None,
+        btn_label: str = "—  Minimize to Notification Bar",
+    ) -> None:
+        self.on_minimize = on_minimize
+        self.on_tap_bg = on_tap_bg
         self.visible = False
         self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.win.get_style_context().add_class("charge-overlay")
@@ -385,19 +422,27 @@ class DarkChargeOverlay:
             grid.attach(box, col, row, 1, 1)
             self.val_labels[key] = lbl_v
 
-        self.lbl_hint = Gtk.Label(label="Tap anywhere to dismiss")
-        self.lbl_hint.get_style_context().add_class("charge-hint")
-        outer.pack_start(self.lbl_hint, False, False, 16)
+        self.btn_minimize = Gtk.Button(label=btn_label)
+        self.btn_minimize.set_relief(Gtk.ReliefStyle.NONE)
+        self.btn_minimize.get_style_context().add_class("charge-min-btn")
+        self.btn_minimize.set_halign(Gtk.Align.CENTER)
+        self.btn_minimize.connect("clicked", self._on_minimize_clicked)
+        outer.pack_start(self.btn_minimize, False, False, 16)
+
+    def _on_minimize_clicked(self, _widget: object) -> None:
+        if self.on_minimize:
+            self.on_minimize()
 
     def _on_tap(self, _widget: object, _event: object) -> bool:
-        if self.on_dismiss:
-            self.on_dismiss()
+        if self.on_tap_bg:
+            self.on_tap_bg()
         return True
 
-    def _on_key(self, _widget: object, _event: object) -> bool:
-        if self.on_dismiss:
-            self.on_dismiss()
-        return True
+    def _on_key(self, _widget: object, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Escape and self.on_minimize:
+            self.on_minimize()
+            return True
+        return False
 
     def update(self, state: dict | None, reconnecting: bool = False) -> None:
         self.lbl_clock.set_text(time.strftime("%H:%M"))
@@ -510,13 +555,18 @@ class ChargeUIDaemon:
         )
 
         self.breather = BacklightBreather()
-        self.overlay = DarkChargeOverlay(on_dismiss=self._on_user_dismiss)
+        self.overlay = DarkChargeOverlay(
+            on_minimize=self.minimize,
+            on_tap_bg=lambda: self.breather.pulse_bright(3000),
+            btn_label="—  Minimize to Notification Bar",
+        )
 
         self.notify_id = 0
         self.prev_active = False
         self.unplugged_since: float | None = None
         self.locked = self._get_locked()
-        self.dismiss_until = 0.0
+        self.minimized = False
+        self.notif_suppressed = False
         self.inhibit_cookie: int | None = None
         self.last_irq_total = read_input_irq_total()
         self.last_activity = time.monotonic()
@@ -526,6 +576,7 @@ class ChargeUIDaemon:
         self._last_notif_state_key: tuple[str, str] | None = None
 
         self.screensaver.connect("g-signal", self._on_ss_signal)
+        self.notif.connect("g-signal", self._on_notif_signal)
 
     def _get_locked(self) -> bool:
         try:
@@ -539,8 +590,19 @@ class ChargeUIDaemon:
             self.locked = bool(params.unpack()[0])
             if not self.locked:
                 self.last_activity = time.monotonic()
-                self.dismiss_until = 0.0
-                self._hide_dark_screen()
+
+    def _on_notif_signal(self, _proxy: object, _sender: str, signal_name: str, params: GLib.Variant) -> None:
+        if signal_name == "ActionInvoked":
+            nid, action_key = params.unpack()
+            if int(nid) == self.notify_id and action_key in ("default", "expand"):
+                self.expand()
+        elif signal_name == "NotificationClosed":
+            nid, reason = params.unpack()
+            if int(nid) == self.notify_id:
+                self.notify_id = 0
+                if int(reason) == 2 and self.minimized:
+                    self.notif_suppressed = True
+                    log("notification dismissed by user while minimized")
 
     def _update_idle(self, now: float) -> None:
         irq = read_input_irq_total()
@@ -625,26 +687,117 @@ class ChargeUIDaemon:
         if self.overlay.visible:
             self.overlay.hide()
 
-    def _on_user_dismiss(self) -> None:
-        now = time.monotonic()
-        self.dismiss_until = now + DISMISS_COOLDOWN_S
-        self.last_activity = now
-        self._hide_dark_screen()
+    def _build_notif_content(self, state: dict) -> tuple[str, str, tuple[str, str]]:
+        cap = state.get("capacity", 0)
+        eta_s = fmt_eta(state)
+        eta_line = f" · {eta_s}" if eta_s != "—" else ""
+        v_mv = int(state.get("voltage_mv", 0))
+        i_ma = int(state.get("current_ma", 0))
+        i_avg = int(state.get("current_avg_ma", 0))
+        power_w = float(state.get("power_w", 0.0))
+        usbin_mv = int(state.get("usbin_mv", 0))
+        chg_state_str = str(state.get("chg_state", "Charging"))
+        ctype_str = str(state.get("charger_type", "USB"))
+        summary = f"⚡ {cap}% · {v_mv} mV · {i_ma:+} mA ({power_w:+.1f} W)"
+        cap_pct = int(state.get("capacity_health_pct") or 0)
+        cycles = int(state.get("cycles", 0))
+        health_name = state.get("health", "Unknown")
+        health_str = (
+            f"{health_name} {cap_pct}% ({cycles} cyc)" if cap_pct > 0 else f"{health_name} ({cycles} cyc)"
+        )
+        body = (
+            f"{chg_state_str} ({ctype_str}) · "
+            f"Avg {i_avg:+} mA · Limit {state.get('ilim_ma', 0)}/{state.get('cc_ma', 0)} mA\n"
+            f"USB {usbin_mv} mV ({state.get('chgin_dtls', '—')}) · "
+            f"{float(state.get('temp_c', 0.0)):.1f}°C · "
+            f"{health_str}{eta_line}"
+        )
+        return summary, body, (chg_state_str, ctype_str)
 
-    def _notify(self, summary: str, body: str, replaces: int, persistent: bool, timeout_ms: int) -> int:
+    def _post_minimized_notif(self, state: dict, force: bool = False) -> None:
+        now = time.monotonic()
+        summary, body, state_key = self._build_notif_content(state)
+        payload = (summary, body)
+        state_changed = state_key != self._last_notif_state_key
+        if (
+            force
+            or self.notify_id == 0
+            or state_changed
+            or (payload != self._last_notif_payload and (now - self._last_notif_ts) >= NOTIF_MIN_INTERVAL_S)
+        ):
+            self.notify_id = self._notify(
+                summary,
+                body,
+                self.notify_id,
+                True,
+                0,
+                actions=["default", "Expand", "expand", "Expand"],
+                urgency=0,
+            )
+            self._last_notif_payload = payload
+            self._last_notif_state_key = state_key
+            self._last_notif_ts = now
+
+    def minimize(self) -> None:
+        self.minimized = True
+        self.notif_suppressed = False
+        self._hide_dark_screen()
+        self._uninhibit()
+        state = load_state()
+        if state and state.get("charging_active"):
+            self._post_minimized_notif(state, force=True)
+            log(f"minimized to notification bar (id={self.notify_id})")
+        else:
+            log("minimized (not charging)")
+
+    def expand(self) -> None:
+        self.minimized = False
+        self.notif_suppressed = False
+        self.woke_for_session = False
+        if self.notify_id > 0:
+            self._close_notif(self.notify_id)
+            self.notify_id = 0
+        self._last_notif_payload = None
+        self._last_notif_state_key = None
+        state = load_state()
+        if state:
+            if state.get("charging_active"):
+                self._inhibit()
+            self._show_dark_screen(state)
+        log("expanded charging screen")
+
+    def _notify(
+        self,
+        summary: str,
+        body: str,
+        replaces: int,
+        persistent: bool,
+        timeout_ms: int,
+        actions: list[str] | None = None,
+        urgency: int = 0,
+    ) -> int:
         hints = {
             "resident": GLib.Variant("b", persistent),
             "transient": GLib.Variant("b", not persistent),
             "suppress-sound": GLib.Variant("b", True),
             "category": GLib.Variant("s", "device.power"),
-            "urgency": GLib.Variant("y", 1),
+            "urgency": GLib.Variant("y", urgency),
         }
         try:
             res = self.notif.call_sync(
                 "Notify",
                 GLib.Variant(
                     "(susssasa{sv}i)",
-                    ("Charging", replaces, "battery-good-charging-symbolic", summary, body, [], hints, timeout_ms),
+                    (
+                        "Charging",
+                        replaces,
+                        "battery-good-charging-symbolic",
+                        summary,
+                        body,
+                        actions or [],
+                        hints,
+                        timeout_ms,
+                    ),
                 ),
                 Gio.DBusCallFlags.NONE,
                 2000,
@@ -681,10 +834,14 @@ class ChargeUIDaemon:
         if active:
             if not self.prev_active and self.unplugged_since is None:
                 haptic_click()
-                self.dismiss_until = 0.0
+                self.minimized = False
+                self.notif_suppressed = False
                 self.woke_for_session = False
                 self._last_notif_payload = None
                 self._last_notif_state_key = None
+                if self.notify_id > 0:
+                    self._close_notif(self.notify_id)
+                    self.notify_id = 0
                 self._inhibit()
             elif self.unplugged_since is not None:
                 # Cable reconnected within grace window!
@@ -692,45 +849,16 @@ class ChargeUIDaemon:
                 self.breather.resume_breathing()
             self.prev_active = True
 
-            eta_s = fmt_eta(state)
-            eta_line = f" · {eta_s}" if eta_s != "—" else ""
-            v_mv = int(state.get("voltage_mv", 0))
-            i_ma = int(state.get("current_ma", 0))
-            i_avg = int(state.get("current_avg_ma", 0))
-            power_w = float(state.get("power_w", 0.0))
-            usbin_mv = int(state.get("usbin_mv", 0))
-            chg_state_str = str(state.get("chg_state", "Charging"))
-            ctype_str = str(state.get("charger_type", "USB"))
-            summary = f"⚡ {cap}% · {v_mv} mV · {i_ma:+} mA ({power_w:+.1f} W)"
-            cap_pct = int(state.get("capacity_health_pct") or 0)
-            cycles = int(state.get("cycles", 0))
-            health_name = state.get("health", "Unknown")
-            health_str = (
-                f"{health_name} {cap_pct}% ({cycles} cyc)" if cap_pct > 0 else f"{health_name} ({cycles} cyc)"
-            )
-            body = (
-                f"{chg_state_str} ({ctype_str}) · "
-                f"Avg {i_avg:+} mA · Limit {state.get('ilim_ma', 0)}/{state.get('cc_ma', 0)} mA\n"
-                f"USB {usbin_mv} mV ({state.get('chgin_dtls', '—')}) · "
-                f"{float(state.get('temp_c', 0.0)):.1f}°C · "
-                f"{health_str}{eta_line}"
-            )
-            state_key = (chg_state_str, ctype_str)
-            idle_s = now - self.last_activity
-            should_dark = (now >= self.dismiss_until) and (self.locked or idle_s >= IDLE_TIMEOUT_S)
-            if should_dark:
+            if not self.minimized:
                 self._show_dark_screen(state)
-            elif self.overlay.visible:
-                self.overlay.update(state, reconnecting=False)
-
-            if not self.overlay.visible:
-                payload = (summary, body)
-                state_changed = state_key != self._last_notif_state_key
-                if state_changed or (payload != self._last_notif_payload and (now - self._last_notif_ts) >= NOTIF_MIN_INTERVAL_S):
-                    self.notify_id = self._notify(summary, body, self.notify_id, True, 0)
-                    self._last_notif_payload = payload
-                    self._last_notif_state_key = state_key
-                    self._last_notif_ts = now
+                if self.notify_id > 0:
+                    self._close_notif(self.notify_id)
+                    self.notify_id = 0
+            else:
+                self._hide_dark_screen()
+                self._uninhibit()
+                if not self.notif_suppressed:
+                    self._post_minimized_notif(state, force=False)
         else:
             if self.prev_active:
                 if self.unplugged_since is None:
@@ -743,7 +871,8 @@ class ChargeUIDaemon:
                 # Real unplug after grace window
                 self.prev_active = False
                 self.unplugged_since = None
-                self.dismiss_until = 0.0
+                self.minimized = False
+                self.notif_suppressed = False
                 self.woke_for_session = False
                 self._last_notif_payload = None
                 self._last_notif_state_key = None
@@ -758,6 +887,7 @@ class ChargeUIDaemon:
                     0,
                     False,
                     4000,
+                    urgency=1,
                 )
             else:
                 self._hide_dark_screen()
@@ -771,29 +901,61 @@ class ChargeUIDaemon:
         self._close_notif(self.notify_id)
 
 
+def _signal_daemon(sig: int) -> bool:
+    p = pid_file_path()
+    try:
+        pid = int(p.read_text().strip())
+        os.kill(pid, sig)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def run_daemon() -> int:
     install_css()
+    pid_path = pid_file_path()
+    try:
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        pid_path.write_text(f"{os.getpid()}\n")
+    except OSError as exc:
+        log(f"pid file write error: {exc}")
+
     daemon = ChargeUIDaemon()
     loop = GLib.MainLoop()
 
     def _stop(_sig: int, _frame: object) -> None:
         loop.quit()
 
+    def _on_usr1() -> bool:
+        daemon.expand()
+        return True
+
+    def _on_usr2() -> bool:
+        daemon.minimize()
+        return True
+
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_usr1)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, _on_usr2)
     daemon._tick()
     GLib.timeout_add_seconds(TICK_INTERVAL_S, daemon._tick)
     try:
         loop.run()
     finally:
         daemon.cleanup()
+        try:
+            if pid_path.exists() and pid_path.read_text().strip() == str(os.getpid()):
+                pid_path.unlink()
+        except OSError:
+            pass
     return 0
 
 
 def run_preview() -> int:
     install_css()
     loop = GLib.MainLoop()
-    overlay = DarkChargeOverlay(on_dismiss=loop.quit)
+    overlay = DarkChargeOverlay(on_minimize=loop.quit, on_tap_bg=None, btn_label="Close")
 
     def _stop(_sig: int, _frame: object) -> None:
         loop.quit()
@@ -821,7 +983,16 @@ def main() -> int:
         return run_daemon()
     if mode == "preview":
         return run_preview()
-    print("Usage: tabs8-charge-ui [daemon|preview]", file=sys.stderr)
+    if mode == "expand":
+        return 0 if _signal_daemon(signal.SIGUSR1) else 1
+    if mode == "minimize":
+        return 0 if _signal_daemon(signal.SIGUSR2) else 1
+    if mode == "open":
+        state = load_state()
+        if state and state.get("charging_active") and _signal_daemon(signal.SIGUSR1):
+            return 0
+        return run_preview()
+    print("Usage: tabs8-charge-ui [daemon|preview|open|expand|minimize]", file=sys.stderr)
     return 2
 
 

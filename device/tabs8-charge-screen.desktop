@@ -2,7 +2,7 @@
 Type=Application
 Name=Charging Screen
 Comment=Live dark charging & battery telemetry overlay
-Exec=/usr/local/bin/tabs8-charge-ui preview
+Exec=/usr/local/bin/tabs8-charge-ui open
 Icon=battery-good-charging-symbolic
 Terminal=false
 Categories=System;Utility;
