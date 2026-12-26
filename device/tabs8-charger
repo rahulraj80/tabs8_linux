@@ -68,7 +68,15 @@ CHG_CNFG_04_CV_MASK = 0x1F
 CHG_CNFG_06_PROT_MASK = 0x0C
 CHG_CNFG_09_ILIM_MASK = 0x7F
 CHG_CNFG_12_CHGINSEL = 0x20
+CHG_CNFG_12_B2SOVRC_MASK = 0x07
+CHG_CNFG_12_B2SOVRC_6A = 0x07
 BYP_DTLS_CHGIN_REG = 0x08
+
+# Samsung max77849_charger_initialize() defaults
+CHG_CNFG_01_INIT = 0x30  # FCHGTIME disabled, CHG_RSTRT disabled
+CHG_CNFG_03_INIT = 0x38  # TO_ITH=100mA (0), TO_TIME=70min (7)
+FALSE_FULL_RESTART_COOLDOWN_S = 300.0
+FALSE_FULL_MAX_CAP = 95
 
 CV_4350MV = 0x1D
 CV_4200MV = 0x16
@@ -254,10 +262,30 @@ def verify_ids(bus: I2CBus) -> tuple[int, int, int]:
     return muic_id, pmic_id1, pmic_id2
 
 
-def ensure_unlocked(bus: I2CBus) -> None:
+def init_charger_regs(bus: I2CBus, unlock: bool = True) -> None:
+    if unlock:
+        ensure_unlocked(bus)
+    if bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_01) != CHG_CNFG_01_INIT:
+        bus.write_byte_data(ADDR_PMIC, REG_CHG_CNFG_01, CHG_CNFG_01_INIT)
+        log(f"init CHG_CNFG_01 -> {CHG_CNFG_01_INIT:#04x}")
+    if bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_03) != CHG_CNFG_03_INIT:
+        bus.write_byte_data(ADDR_PMIC, REG_CHG_CNFG_03, CHG_CNFG_03_INIT)
+        log(f"init CHG_CNFG_03 -> {CHG_CNFG_03_INIT:#04x}")
+    mask = CHG_CNFG_12_CHGINSEL | CHG_CNFG_12_B2SOVRC_MASK
+    want = CHG_CNFG_12_CHGINSEL | CHG_CNFG_12_B2SOVRC_6A
+    old = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_12)
+    if (old & mask) != want:
+        new = bus.update_bits(ADDR_PMIC, REG_CHG_CNFG_12, mask, want)
+        log(f"init CHG_CNFG_12: {old:#04x} -> {new:#04x}")
+
+
+def ensure_unlocked(bus: I2CBus) -> bool:
     val = bus.read_byte_data(ADDR_PMIC, REG_CHG_CNFG_06)
     if (val & CHG_CNFG_06_PROT_MASK) != CHG_CNFG_06_PROT_MASK:
         bus.write_byte_data(ADDR_PMIC, REG_CHG_CNFG_06, 0x0C)
+        init_charger_regs(bus, unlock=False)
+        return True
+    return False
 
 
 def set_chg_disabled(bus: I2CBus) -> None:
@@ -362,6 +390,8 @@ def publish_state(snap: dict[str, int], sag_streak: int = 0) -> None:
         cycles = _read_int(BATT_DIR / "cycle_count")
         c_now_uah = _read_int(BATT_DIR / "charge_now")
         c_full_uah = _read_int(BATT_DIR / "charge_full")
+        c_design_uah = _read_int(BATT_DIR / "charge_full_design")
+        ocv_uv = _read_int(BATT_DIR / "voltage_ocv")
         health = read_sysfs(BATT_DIR / "health", "Unknown")
         usbin_uv = _read_int(USBIN_ADC)
         vsys_uv = _read_int(VSYS_ADC)
@@ -372,6 +402,14 @@ def publish_state(snap: dict[str, int], sag_streak: int = 0) -> None:
         power_w = round((v_uv / 1_000_000) * (i_ua / 1_000_000), 2)
         c_now_mah = round(c_now_uah / 1000)
         c_full_mah = round(c_full_uah / 1000)
+        c_design_mah = round(c_design_uah / 1000)
+        capacity_health_pct = round((c_full_mah / c_design_mah) * 100) if c_design_mah > 0 else 0
+        ocv_mv = round(ocv_uv / 1000)
+        batt_esr_mohm = (
+            round(abs(v_mv - ocv_mv) / (abs(i_ma) / 1000.0))
+            if (ocv_mv > 0 and abs(i_ma) >= 80)
+            else 0
+        )
         usbin_mv = round(usbin_uv / 1000)
         ilim_ma = (snap["c09"] & CHG_CNFG_09_ILIM_MASK) * ILIM_STEP_MA
 
@@ -415,9 +453,13 @@ def publish_state(snap: dict[str, int], sag_streak: int = 0) -> None:
             "power_w": power_w,
             "temp_c": round(temp_raw / 10.0, 1),
             "health": health,
+            "capacity_health_pct": capacity_health_pct,
             "cycles": cycles,
+            "ocv_mv": ocv_mv,
+            "batt_esr_mohm": batt_esr_mohm,
             "charge_now_mah": c_now_mah,
             "charge_full_mah": c_full_mah,
+            "charge_full_design_mah": c_design_mah,
             "eta_min": eta_min,
             "eta_kind": eta_kind,
             "cpu_governor": _read_cpu_governor(),
@@ -442,6 +484,7 @@ class ChargerController:
         self.sag_streak = 0
         self.last_probe_ts = 0.0
         self.last_backoff_ts = 0.0
+        self.last_restart_ts = 0.0
         self.last_failed_probe_reg: int | None = None
         self.last_state_key: tuple[object, ...] | None = None
         self.vbus_present = False
@@ -457,6 +500,7 @@ class ChargerController:
         self.sag_streak = 0
         self.last_probe_ts = 0.0
         self.last_backoff_ts = 0.0
+        self.last_restart_ts = 0.0
         self.last_failed_probe_reg = None
 
     def step(self) -> None:
@@ -535,6 +579,35 @@ class ChargerController:
         batt_mv = _read_int(BATT_DIR / "voltage_now") // 1000
         reg_loop = bool(snap["byp_dtls"] & BYP_DTLS_CHGIN_REG)
 
+        # False-Full / Premature Top-Off Timer / Timer Fault recovery below 95%
+        cap = _read_int(BATT_DIR / "capacity")
+        if (
+            chg_on
+            and not warm
+            and snap["chgin_dtls"] == 3
+            and snap["chg_dtls"] in (4, 5, 6)
+            and cap < FALSE_FULL_MAX_CAP
+            and (now - self.last_restart_ts) >= FALSE_FULL_RESTART_COOLDOWN_S
+        ):
+            log(f"restarting charge after premature chg_dtls={snap['chg_dtls']} at {cap}%")
+            self.bus.update_bits(
+                ADDR_PMIC,
+                REG_CHG_CNFG_00,
+                CHG_CNFG_00_CHG_EN | CHG_CNFG_00_BUCK_EN,
+                CHG_CNFG_00_BUCK_EN,
+            )
+            time.sleep(0.15)
+            self.bus.update_bits(
+                ADDR_PMIC,
+                REG_CHG_CNFG_00,
+                CHG_CNFG_00_CHG_EN | CHG_CNFG_00_BUCK_EN,
+                CHG_CNFG_00_BUCK_EN | CHG_CNFG_00_CHG_EN,
+            )
+            self.last_restart_ts = now
+            snap = read_snapshot(self.bus)
+            chg_on = bool(snap["c00"] & CHG_CNFG_00_CHG_EN)
+            reg_loop = bool(snap["byp_dtls"] & BYP_DTLS_CHGIN_REG)
+
         # Steady-state sag resistance & backoff
         if chg_on:
             # Case A: Hard UVLO -> immediate -100 mA backoff
@@ -571,7 +644,9 @@ class ChargerController:
                 return
 
             # Case C: Mild CHGIN<MBAT while still charging, or hardware input reg loop
-            if (snap["chgin_dtls"] == 1 and snap["chg_dtls"] in (0, 1, 2)) or reg_loop:
+            if (snap["chgin_dtls"] == 1 and snap["chg_dtls"] in (0, 1, 2)) or (
+                reg_loop and (snap["chgin_dtls"] < 3 or (0 < usbin_mv < 4200))
+            ):
                 self.sag_streak += 1
                 if self.sag_streak < SAG_HOLD_TICKS:
                     publish_state(read_snapshot(self.bus), self.sag_streak)
@@ -595,7 +670,7 @@ class ChargerController:
                 return
 
             # Case D: Healthy
-            if snap["chgin_dtls"] == 3 and not reg_loop:
+            if snap["chgin_dtls"] == 3 and (not reg_loop or usbin_mv >= 4200):
                 self.sag_streak = 0
 
         need_enable = (not chg_on) or cur_cc_reg == 0
@@ -646,7 +721,7 @@ class ChargerController:
             and not warm
             and snap["chgin_dtls"] == 3
             and not reg_loop
-            and snap["chg_dtls"] in (0, 1, 2)
+            and snap["chg_dtls"] in (0, 1, 2, 3)
             and cur_ilim_reg < type_max_ilim_reg
             and (now - max(self.last_probe_ts, self.last_backoff_ts)) >= PROBE_INTERVAL_S
         ):
@@ -662,7 +737,7 @@ class ChargerController:
             chg_d = d1 & 0x0F
             byp_d = d2 & 0x0F
             new_usbin_mv = _read_int(USBIN_ADC) // 1000
-            if chgin_d == 3 and chg_d in (0, 1, 2) and (byp_d & BYP_DTLS_CHGIN_REG) == 0:
+            if chgin_d == 3 and chg_d in (0, 1, 2, 3) and (byp_d & BYP_DTLS_CHGIN_REG) == 0:
                 old_ma = cur_ilim_reg * ILIM_STEP_MA
                 cur_ilim_reg = probe_reg
                 self.last_failed_probe_reg = None
@@ -762,12 +837,14 @@ def main() -> int:
             return cmd_status(bus)
         if cmd == "apply-once":
             verify_ids(bus)
+            init_charger_regs(bus)
             ctrl = ChargerController(bus)
             ctrl.step()
             return cmd_status(bus)
         if cmd == "daemon":
             muic_id, pmic_id1, pmic_id2 = verify_ids(bus)
             log(f"started on {bus_path} (muic={muic_id:#04x}, pmic={pmic_id1:#04x}/{pmic_id2:#04x})")
+            init_charger_regs(bus)
             stop = False
 
             def _handle_sig(signum: int, _frame: object) -> None:

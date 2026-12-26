@@ -446,8 +446,11 @@ class DarkChargeOverlay:
             f"{state.get('ilim_ma', 0)} in / {state.get('cc_ma', 0)} CC mA"
         )
         self.val_labels["temp"].set_text(f"{float(state.get('temp_c', 0.0)):.1f} °C")
+        cap_pct = int(state.get("capacity_health_pct") or 0)
+        cycles = int(state.get("cycles", 0))
+        health_name = state.get("health", "Unknown")
         self.val_labels["health"].set_text(
-            f"{state.get('health', 'Unknown')} ({state.get('cycles', 0)} cycles)"
+            f"{health_name} · {cap_pct}% ({cycles} cyc)" if cap_pct > 0 else f"{health_name} ({cycles} cyc)"
         )
         self.val_labels["cap_mah"].set_text(
             f"{state.get('charge_now_mah', 0)} / {state.get('charge_full_mah', 0)} mAh"
@@ -699,12 +702,18 @@ class ChargeUIDaemon:
             chg_state_str = str(state.get("chg_state", "Charging"))
             ctype_str = str(state.get("charger_type", "USB"))
             summary = f"⚡ {cap}% · {v_mv} mV · {i_ma:+} mA ({power_w:+.1f} W)"
+            cap_pct = int(state.get("capacity_health_pct") or 0)
+            cycles = int(state.get("cycles", 0))
+            health_name = state.get("health", "Unknown")
+            health_str = (
+                f"{health_name} {cap_pct}% ({cycles} cyc)" if cap_pct > 0 else f"{health_name} ({cycles} cyc)"
+            )
             body = (
                 f"{chg_state_str} ({ctype_str}) · "
                 f"Avg {i_avg:+} mA · Limit {state.get('ilim_ma', 0)}/{state.get('cc_ma', 0)} mA\n"
                 f"USB {usbin_mv} mV ({state.get('chgin_dtls', '—')}) · "
                 f"{float(state.get('temp_c', 0.0)):.1f}°C · "
-                f"{state.get('health', 'Unknown')} ({state.get('cycles', 0)} cyc){eta_line}"
+                f"{health_str}{eta_line}"
             )
             state_key = (chg_state_str, ctype_str)
             idle_s = now - self.last_activity

@@ -1,0 +1,14 @@
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -264,7 +264,10 @@
+ 		if (ret < 0)
+ 			return ret;
+ 
+-		val->intval = data;
++		if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX17055)
++			val->intval = data * 16 / 100;
++		else
++			val->intval = data / 100;
+ 		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+ 		ret = regmap_read(map, MAX17042_MinMaxVolt, &data);
