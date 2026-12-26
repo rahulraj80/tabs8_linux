@@ -137,7 +137,7 @@ CHGIN_DTLS_NAMES = {
 CHGTYP_TARGETS_MA = {
     3: (1800, 1200),  # DCP (ILIM headroom, Samsung gt58 CC=1200mA)
     6: (1800, 1200),  # SPECIAL_2A
-    2: (1200, 1400),  # CDP
+    2: (1200, 1200),  # CDP
     5: (1000, 1000),  # 1A
     1: (500, 500),    # USB SDP
     4: (500, 500),    # 500mA
