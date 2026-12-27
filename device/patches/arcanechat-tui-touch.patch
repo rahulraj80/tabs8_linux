@@ -1,0 +1,878 @@
+diff --git a/arcanechat_tui/application.py b/arcanechat_tui/application.py
+index a83ecaf..8c8ade6 100644
+--- a/arcanechat_tui/application.py
++++ b/arcanechat_tui/application.py
+@@ -1,17 +1,18 @@
+-"""Main UI program"""
++"""Main UI program with touch toolbar and attachment preview/open overlays."""
+ 
+ import sys
+ from threading import Thread
+-from typing import Optional, Tuple
++from typing import Any, Optional, Tuple
+ 
+ import urwid
+-from deltachat2 import Client
++from deltachat2 import Client, JsonRpcError, MsgData
+ 
++from .attachments import FilePickerDialog, PreviewDialog, make_pill_button, open_external
+ from .cards_widget import CardsWidget
+ from .chatlist import CHAT_SELECTED, ChatListWidget
+ from .composer import SENDING_MSG_FAILED, ComposerWidget
+ from .container import Container
+-from .conversation import ConversationWidget
++from .conversation import OPEN_ATTACHMENT, OPEN_URL, PREVIEW_ATTACHMENT, ConversationWidget
+ from .eventcenter import CHATLIST_CHANGED, MESSAGES_CHANGED, EventCenter
+ from .util import shorten_text
+ from .welcome_widget import WelcomeWidget
+@@ -24,16 +25,21 @@ class Application:
+         self.client = client
+         self.keymap = keymap
+         self.accid: Optional[int] = None
++        self.chatlist_visible = True
++        self._overlay_open = False
+         eventcenter = EventCenter()
+ 
+         self.chatlist = ChatListWidget(client)
+         urwid.connect_signal(eventcenter, CHATLIST_CHANGED, self.chatlist.chatlist_changed)
+-        chatlist_cont = Container(self.chatlist, self._chatlist_keypress)
++        self.chatlist_cont = Container(self.chatlist, self._chatlist_keypress)
+ 
+-        conversation = ConversationWidget(client, theme["background"][-1])
+-        urwid.connect_signal(self.chatlist, CHAT_SELECTED, conversation.set_chat)
+-        urwid.connect_signal(eventcenter, MESSAGES_CHANGED, conversation.messages_changed)
+-        conversation_cont = Container(conversation, self._conversation_keypress)
++        self.conversation = ConversationWidget(client, theme["background"][-1])
++        urwid.connect_signal(self.chatlist, CHAT_SELECTED, self.conversation.set_chat)
++        urwid.connect_signal(eventcenter, MESSAGES_CHANGED, self.conversation.messages_changed)
++        urwid.connect_signal(self.conversation, PREVIEW_ATTACHMENT, self.preview_attachment)
++        urwid.connect_signal(self.conversation, OPEN_ATTACHMENT, self.open_attachment)
++        urwid.connect_signal(self.conversation, OPEN_URL, self.open_url)
++        conversation_cont = Container(self.conversation, self._conversation_keypress)
+ 
+         composer = ComposerWidget(client, keymap)
+         urwid.connect_signal(self.chatlist, CHAT_SELECTED, composer.set_chat)
+@@ -45,17 +51,33 @@ class Application:
+         self.cards.show("welcome")
+ 
+         self.right_side = urwid.Pile([self.cards, (urwid.PACK, composer_cont)])
++        self.vsep = urwid.AttrMap(urwid.Filler(urwid.Columns([])), "separator")
+ 
+-        vsep = urwid.AttrMap(urwid.Filler(urwid.Columns([])), "separator")
+-
+-        # layout root
+         self.main_columns = urwid.Columns(
+-            [("weight", 1, chatlist_cont), (1, vsep), ("weight", 4, self.right_side)]
++            [("weight", 1, self.chatlist_cont), (1, self.vsep), ("weight", 4, self.right_side)]
++        )
++
++        # Compact touch toolbar
++        toolbar = urwid.AttrMap(
++            urwid.Columns([
++                ("weight", 1, make_pill_button("☰ Chats", self.toggle_chatlist)),
++                (1, urwid.Text("")),
++                ("weight", 1, make_pill_button("↑ Older", self.conversation.scroll_page_up)),
++                (1, urwid.Text("")),
++                ("weight", 1, make_pill_button("↓ Latest", self.conversation.scroll_latest)),
++                (1, urwid.Text("")),
++                ("weight", 1, make_pill_button("📎 Attach", self.open_file_picker)),
++                (1, urwid.Text("")),
++                ("weight", 1, make_pill_button("✕ Quit", self.exit)),
++            ]),
++            "toolbar",
+         )
+-        self.frame = urwid.Frame(self.main_columns)
++
++        self.frame = urwid.Frame(self.main_columns, header=toolbar)
++        self.root_widget = urwid.AttrMap(self.frame, "background")
+ 
+         self.loop = urwid.MainLoop(
+-            urwid.AttrMap(self.frame, "background"),
++            self.root_widget,
+             [(key, *value) for key, value in theme.items()],
+             unhandled_input=self._unhandled_keypress,
+         )
+@@ -67,6 +89,87 @@ class Application:
+         urwid.connect_signal(eventcenter, MESSAGES_CHANGED, self.messages_changed)
+         client.add_hook(eventcenter.process_core_event)
+ 
++    def _show_overlay(self, widget: urwid.Widget, w_pct: int = 92, h_pct: int = 86) -> None:
++        self._overlay_open = True
++        self.loop.widget = urwid.Overlay(
++            widget,
++            self.root_widget,
++            align="center",
++            width=("relative", w_pct),
++            valign="middle",
++            height=("relative", h_pct),
++            min_width=36,
++            min_height=12,
++        )
++        self.loop.draw_screen()
++
++    def _close_overlay(self) -> None:
++        self._overlay_open = False
++        self.loop.widget = self.root_widget
++        self.loop.draw_screen()
++
++    def toggle_chatlist(self) -> None:
++        self.chatlist_visible = not self.chatlist_visible
++        if self.chatlist_visible:
++            self.main_columns.contents = [
++                (self.chatlist_cont, self.main_columns.options("weight", 1)),
++                (self.vsep, self.main_columns.options("given", 1)),
++                (self.right_side, self.main_columns.options("weight", 4)),
++            ]
++            self.main_columns.focus_position = 0
++        else:
++            self.main_columns.contents = [
++                (self.right_side, self.main_columns.options("weight", 1)),
++            ]
++            self.main_columns.focus_position = 0
++        self.loop.draw_screen()
++
++    def preview_attachment(self, msg: Any) -> None:
++        path = getattr(msg, "file", "") or ""
++        name = getattr(msg, "file_name", "") or ""
++        mime = getattr(msg, "file_mime", "") or ""
++        dlg = PreviewDialog(
++            path=path,
++            file_name=name,
++            declared_mime=mime,
++            on_open=lambda p: self._open_target_with_toast(p),
++            on_close=self._close_overlay,
++        )
++        self._show_overlay(dlg, w_pct=92, h_pct=88)
++
++    def open_attachment(self, msg: Any) -> None:
++        path = getattr(msg, "file", "") or ""
++        self._open_target_with_toast(path)
++
++    def open_url(self, url: str) -> None:
++        self._open_target_with_toast(url)
++
++    def _open_target_with_toast(self, target: str) -> None:
++        ok, info = open_external(target)
++        attr = "status_bar" if ok else "failed"
++        self.toast(urwid.AttrMap(urwid.Text(f" {info}"), attr), 4)
++
++    def open_file_picker(self) -> None:
++        chat = self.chatlist.selected_chat
++        if not chat:
++            self.toast(urwid.AttrMap(urwid.Text(" Select a chat first before attaching a file"), "failed"), 4)
++            return
++
++        def _send_file(path: str) -> None:
++            self._close_overlay()
++            accid, chatid = chat
++            try:
++                info = self.client.rpc.get_basic_chat_info(accid, chatid)
++                if info.is_contact_request:
++                    self.client.rpc.accept_chat(accid, chatid)
++                self.client.rpc.send_msg(accid, chatid, MsgData(file=path))
++                self.toast(urwid.AttrMap(urwid.Text(f" Sent attachment: {path}"), "status_bar"), 4)
++            except JsonRpcError as exc:
++                self.sending_msg_failed(str(exc))
++
++        dlg = FilePickerDialog(start_dir=None, on_pick=_send_file, on_cancel=self._close_overlay)
++        self._show_overlay(dlg, w_pct=86, h_pct=80)
++
+     def _print_title(self) -> None:
+         badge = 0
+         for acc in self.client.rpc.get_all_account_ids():
+@@ -74,7 +177,7 @@ class Application:
+         name = self.client.rpc.get_config(self.accid, "displayname")
+         if not name:
+             name = self.client.rpc.get_config(self.accid, "configured_addr")
+-        name = shorten_text(name, 30)
++        name = shorten_text(name or "Delta Chat", 30)
+         if badge > 0:
+             text = f"\x1b]2;({badge if badge < 999 else '+999'}) {name}\x07"
+         else:
+@@ -88,13 +191,13 @@ class Application:
+     def chat_selected(self, chat: Optional[Tuple[int, int]]) -> None:
+         if chat:
+             self.cards.show("conversation")
+-            # focus composer
+-            self.main_columns.focus_position = 2
++            target_col = 2 if self.chatlist_visible else 0
++            self.main_columns.focus_position = target_col
+             self.right_side.focus_position = 1
+         else:
+             self.cards.show("welcome")
+-            # focus chatlist
+-            self.main_columns.focus_position = 0
++            if self.chatlist_visible:
++                self.main_columns.focus_position = 0
+ 
+     def messages_changed(self, _client: Client, accid: int, chatid: int, _msgid: int) -> None:
+         chat = self.chatlist.selected_chat
+@@ -118,20 +221,23 @@ class Application:
+         self.loop.set_alarm_in(duration, reset_footer)
+ 
+     def _unhandled_keypress(self, key: str) -> None:
++        if self._overlay_open:
++            if key in ("esc", "q"):
++                self._close_overlay()
++            return
+         if key == self.keymap["quit"]:
+             self.exit()
+ 
+     def _chatlist_keypress(self, _size: list, key: str) -> Optional[str]:
+         if key in ("right", "tab"):
+-            # give focus to the composer area
+-            self.main_columns.focus_position = 2
++            target_col = 2 if self.chatlist_visible else 0
++            self.main_columns.focus_position = target_col
+             self.right_side.focus_position = 1
+             return None
+         return key
+ 
+     def _conversation_keypress(self, _size: list, key: str) -> Optional[str]:
+         if key in ("tab", "esc"):
+-            # give focus to the composer area
+             self.right_side.focus_position = 1
+             return None
+         return key
+@@ -146,14 +252,16 @@ class Application:
+         rpc = self.client.rpc
+         self.accid = accid or self.client.rpc.get_selected_account_id()
+         if not self.accid:
+-            accounts = [rpc.is_configured(accid) for accid in rpc.get_all_account_ids()]
++            accounts = [a for a in rpc.get_all_account_ids() if rpc.is_configured(a)]
+             if accounts:
+                 self.accid = accounts[0]
+             else:
+-                print("Error: No account configured yet")
++                print("Error: No account configured yet.")
++                print("Link existing device: arcanechat link \"DCBACKUP:...\"")
++                print("Or sign up / login:   arcanechat link \"dcaccount:chat.tinydispatch.org\"")
+                 sys.exit(1)
+         elif not rpc.is_configured(self.accid):
+-            print("Error: Account configured yet")
++            print("Error: Account is not configured yet.")
+             sys.exit(1)
+ 
+         self.chatlist.set_account(self.accid)
+diff --git a/arcanechat_tui/attachments.py b/arcanechat_tui/attachments.py
+new file mode 100644
+index 0000000..0b9584c
+--- /dev/null
++++ b/arcanechat_tui/attachments.py
+@@ -0,0 +1,320 @@
++"""Touch-friendly attachment preview, external opening, URL extraction, and file picker."""
++
++from __future__ import annotations
++
++import mimetypes
++import os
++import re
++import subprocess
++from pathlib import Path
++from typing import Callable, List, Optional, Tuple
++from urllib.parse import urlparse
++
++import urwid
++
++try:
++    from PIL import Image
++except ImportError:  # pragma: no cover
++    Image = None
++
++URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
++TEXT_EXTS = {
++    ".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".toml", ".ini",
++    ".conf", ".cfg", ".log", ".csv", ".tsv", ".xml", ".html", ".htm", ".css",
++    ".js", ".ts", ".py", ".sh", ".bash", ".zsh", ".c", ".h", ".cpp", ".rs",
++    ".go", ".java", ".sql", ".diff", ".patch", ".env", ".service",
++}
++_CUBE_LEVELS = (0, 95, 135, 175, 215, 255)
++
++
++def human_size(num_bytes: int) -> str:
++    if num_bytes < 0:
++        return "?"
++    if num_bytes < 1024:
++        return f"{num_bytes} B"
++    if num_bytes < 1024 * 1024:
++        return f"{num_bytes / 1024:.1f} KB"
++    return f"{num_bytes / (1024 * 1024):.1f} MB"
++
++
++def detect_mime(path: str, declared: str = "") -> str:
++    if declared and declared != "application/octet-stream":
++        return declared
++    guessed, _ = mimetypes.guess_type(path)
++    return guessed or declared or "application/octet-stream"
++
++
++def extract_urls(text: str, limit: int = 2) -> List[Tuple[str, str]]:
++    """Return up to `limit` unique (short_label, full_url) pairs found in message text."""
++    if not text:
++        return []
++    seen = set()
++    out: List[Tuple[str, str]] = []
++    for m in URL_RE.finditer(text):
++        url = m.group(0).rstrip(".,;:!?)")
++        if url in seen:
++            continue
++        seen.add(url)
++        host = urlparse(url).netloc or url
++        if len(host) > 22:
++            host = host[:19] + "…"
++        out.append((host, url))
++        if len(out) >= limit:
++            break
++    return out
++
++
++def open_external(target: str) -> Tuple[bool, str]:
++    """Open a local file or URL detached via xdg-open without touching the terminal."""
++    if not target:
++        return False, "No file or URL attached"
++    if not target.startswith(("http://", "https://")) and not Path(target).exists():
++        return False, f"File missing: {target}"
++    try:
++        subprocess.Popen(
++            ["xdg-open", target],
++            stdin=subprocess.DEVNULL,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++            start_new_session=True,
++        )
++        name = Path(target).name if not target.startswith(("http://", "https://")) else target
++        return True, f"Opened {name}"
++    except OSError as exc:
++        return False, f"xdg-open failed: {exc}"
++
++
++def _rgb_to_xterm256(r: int, g: int, b: int) -> str:
++    def _nearest(v: int) -> int:
++        best = 0
++        best_d = 999
++        for idx, lv in enumerate(_CUBE_LEVELS):
++            d = abs(v - lv)
++            if d < best_d:
++                best_d = d
++                best = idx
++        return best
++
++    ri, gi, bi = _nearest(r), _nearest(g), _nearest(b)
++    # Grayscale ramp check
++    avg = round((r + g + b) / 3)
++    if max(abs(r - g), abs(g - b), abs(r - b)) < 10:
++        if avg < 8:
++            return "h16"
++        if avg > 244:
++            return "h231"
++        gray = min(23, max(0, round((avg - 8) / 10)))
++        return f"h{232 + gray}"
++    return f"h{16 + 36 * ri + 6 * gi + bi}"
++
++
++def is_image_file(path: str, mime: str) -> bool:
++    return mime.startswith("image/") or Path(path).suffix.lower() in {
++        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
++    }
++
++
++def is_text_file(path: str, mime: str) -> bool:
++    return mime.startswith("text/") or mime in {
++        "application/json", "application/xml", "application/javascript",
++    } or Path(path).suffix.lower() in TEXT_EXTS
++
++
++def render_image_preview(path: str, max_cols: int = 56, max_rows: int = 16) -> Tuple[List[urwid.Widget], str]:
++    if Image is None:
++        return [urwid.Text(("system_msg", "  Pillow is not installed — tap 'Open in App' to view image."))], ""
++    try:
++        with Image.open(path) as im:
++            orig_info = f"{im.width}×{im.height} px · {im.format or 'IMG'}"
++            im = im.convert("RGB")
++            max_px_h = max_rows * 2
++            scale = min(max_cols / max(1, im.width), max_px_h / max(1, im.height), 1.0)
++            new_w = max(2, int(round(im.width * scale)))
++            new_h = max(2, int(round(im.height * scale)))
++            if new_h % 2 == 1:
++                new_h += 1
++            im = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
++            px = im.load()
++            widgets: List[urwid.Widget] = []
++            for y in range(0, new_h, 2):
++                markup = []
++                for x in range(new_w):
++                    r1, g1, b1 = px[x, y]
++                    r2, g2, b2 = px[x, y + 1]
++                    fg = _rgb_to_xterm256(r1, g1, b1)
++                    bg = _rgb_to_xterm256(r2, g2, b2)
++                    markup.append((urwid.AttrSpec(fg, bg), "▀"))
++                widgets.append(urwid.Text(markup, align="center", wrap="clip"))
++            return widgets, orig_info
++    except Exception as exc:
++        return [urwid.Text(("failed", f"  Cannot preview image: {exc}"))], ""
++
++
++def render_text_preview(path: str, max_bytes: int = 65536, max_lines: int = 200) -> List[urwid.Widget]:
++    try:
++        raw = Path(path).read_bytes()[:max_bytes]
++        text = raw.decode("utf-8", errors="replace")
++    except OSError as exc:
++        return [urwid.Text(("failed", f"  Cannot read file: {exc}"))]
++    lines = text.splitlines()
++    truncated = len(lines) > max_lines or len(raw) >= max_bytes
++    shown = lines[:max_lines] if lines else ["(empty file)"]
++    widgets: List[urwid.Widget] = [urwid.Text(line, wrap="space") for line in shown]
++    if truncated:
++        widgets.append(urwid.Text(("system_msg", "  … preview truncated — tap 'Open in App' for full file")))
++    return widgets
++
++
++def make_pill_button(label: str, on_click: Callable, attr: str = "btn", focus_attr: str = "btn_focus") -> urwid.Widget:
++    btn = urwid.Button(label, on_press=lambda _b: on_click())
++    btn._label.align = "center"
++    return urwid.AttrMap(btn, attr, focus_map=focus_attr)
++
++
++class PreviewDialog(urwid.WidgetWrap):
++    """Touch-friendly modal attachment preview with Open in App + Close buttons."""
++
++    def __init__(
++        self,
++        path: str,
++        file_name: str,
++        declared_mime: str,
++        on_open: Callable[[str], None],
++        on_close: Callable[[], None],
++    ) -> None:
++        self.path = path
++        self.on_open = on_open
++        self.on_close = on_close
++
++        p = Path(path) if path else None
++        exists = bool(p and p.exists())
++        size_s = human_size(p.stat().st_size) if exists else "missing"
++        mime = detect_mime(path, declared_mime)
++        extra = ""
++
++        if not exists:
++            body_widgets: List[urwid.Widget] = [
++                urwid.Text(("failed", f"\n  Attachment file not found:\n  {path or '(none)'}\n"))
++            ]
++        elif is_image_file(path, mime):
++            body_widgets, extra = render_image_preview(path)
++            body_widgets.append(urwid.Text(("system_msg", "\n  Inline ANSI preview · tap 'Open in App' for crisp full-res Loupe view."), align="center"))
++        elif is_text_file(path, mime):
++            body_widgets = render_text_preview(path)
++        else:
++            body_widgets = [
++                urwid.Text(""),
++                urwid.Text(("attach_badge", f"  📎 {file_name or p.name}"), align="center"),
++                urwid.Text(f"  Type: {mime}", align="center"),
++                urwid.Text(f"  Size: {size_s}", align="center"),
++                urwid.Text(f"  Path: {path}", align="center"),
++                urwid.Text(""),
++                urwid.Text(("system_msg", "  Binary/document preview is best viewed externally."), align="center"),
++                urwid.Text(("system_msg", "  Tap 'Open in App' (Papers / Firefox / system viewer)."), align="center"),
++            ]
++
++        title = f" Preview: {file_name or (p.name if p else 'Attachment')} "
++        meta_parts = [mime, size_s]
++        if extra:
++            meta_parts.append(extra)
++        header = urwid.AttrMap(urwid.Text(f"  {' · '.join(meta_parts)}"), "status_bar")
++
++        listbox = urwid.ListBox(urwid.SimpleFocusListWalker(body_widgets))
++
++        btn_open = make_pill_button("↗ Open in App", lambda: self.on_open(self.path))
++        btn_close = make_pill_button("✕ Close", self.on_close)
++        footer = urwid.AttrMap(
++            urwid.Columns([("weight", 1, btn_open), (1, urwid.Text("")), ("weight", 1, btn_close)]),
++            "toolbar",
++        )
++
++        frame = urwid.Frame(header=header, body=listbox, footer=footer)
++        box = urwid.LineBox(urwid.AttrMap(frame, "modal_bg"), title=title)
++        super().__init__(urwid.AttrMap(box, "modal_border"))
++
++    def keypress(self, size: tuple, key: str) -> Optional[str]:
++        if key in ("esc", "q"):
++            self.on_close()
++            return None
++        if key in ("o", "O"):
++            self.on_open(self.path)
++            return None
++        return super().keypress(size, key)
++
++
++class FilePickerDialog(urwid.WidgetWrap):
++    """Touch-friendly file picker overlay for sending attachments."""
++
++    def __init__(
++        self,
++        start_dir: Optional[Path],
++        on_pick: Callable[[str], None],
++        on_cancel: Callable[[], None],
++    ) -> None:
++        self.on_pick = on_pick
++        self.on_cancel = on_cancel
++        home = Path.home()
++        downloads = home / "Downloads"
++        self.cwd = start_dir if (start_dir and start_dir.is_dir()) else (downloads if downloads.is_dir() else home)
++        self.walker = urwid.SimpleFocusListWalker([])
++        self.path_label = urwid.Text("", wrap="clip")
++        self.listbox = urwid.ListBox(self.walker)
++
++        nav = urwid.AttrMap(
++            urwid.Columns([
++                ("weight", 1, make_pill_button("~ Home", lambda: self._chdir(home))),
++                (1, urwid.Text("")),
++                ("weight", 1, make_pill_button("Downloads", lambda: self._chdir(downloads if downloads.is_dir() else home))),
++                (1, urwid.Text("")),
++                ("weight", 1, make_pill_button(".. Up", lambda: self._chdir(self.cwd.parent))),
++            ]),
++            "toolbar",
++        )
++        header = urwid.Pile([urwid.AttrMap(self.path_label, "status_bar"), nav])
++        footer = urwid.AttrMap(make_pill_button("✕ Cancel", self.on_cancel), "toolbar")
++        frame = urwid.Frame(header=header, body=self.listbox, footer=footer)
++        box = urwid.LineBox(urwid.AttrMap(frame, "modal_bg"), title=" Attach File ")
++        super().__init__(urwid.AttrMap(box, "modal_border"))
++        self._refresh()
++
++    def _chdir(self, path: Path) -> None:
++        if path.is_dir():
++            self.cwd = path
++            self._refresh()
++
++    def _refresh(self) -> None:
++        self.path_label.set_text(f"  {self.cwd}")
++        items: List[urwid.Widget] = []
++        try:
++            entries = sorted(
++                self.cwd.iterdir(),
++                key=lambda p: (not p.is_dir(), p.name.lower()),
++            )
++            for entry in entries:
++                if entry.name.startswith("."):
++                    continue
++                if entry.is_dir():
++                    lbl = f"📁 {entry.name}/"
++                    items.append(make_pill_button(lbl, lambda p=entry: self._chdir(p), attr="background", focus_attr="focused_item"))
++                else:
++                    try:
++                        sz = human_size(entry.stat().st_size)
++                    except OSError:
++                        sz = "?"
++                    lbl = f"📄 {entry.name} ({sz})"
++                    items.append(make_pill_button(lbl, lambda p=str(entry): self.on_pick(p), attr="background", focus_attr="focused_item"))
++        except OSError as exc:
++            items.append(urwid.Text(("failed", f"  Cannot list directory: {exc}")))
++        if not items:
++            items.append(urwid.Text(("system_msg", "  (empty folder)")))
++        self.walker[:] = items
++        self.listbox.set_focus(0)
++
++    def keypress(self, size: tuple, key: str) -> Optional[str]:
++        if key in ("esc", "q"):
++            self.on_cancel()
++            return None
++        if key == "backspace":
++            self._chdir(self.cwd.parent)
++            return None
++        return super().keypress(size, key)
+diff --git a/arcanechat_tui/cli.py b/arcanechat_tui/cli.py
+index 6593a82..42458a0 100644
+--- a/arcanechat_tui/cli.py
++++ b/arcanechat_tui/cli.py
+@@ -5,7 +5,7 @@ from argparse import ArgumentParser, Namespace
+ from typing import Callable
+ 
+ from appdirs import user_config_dir
+-from deltachat2 import Client, JsonRpcError
++from deltachat2 import Client, EventType, JsonRpcError
+ 
+ from . import APP_NAME
+ from ._version import __version__
+@@ -52,6 +52,12 @@ class Cli:
+         init_parser.add_argument("addr", help="your e-mail address")
+         init_parser.add_argument("password", help="your password")
+ 
++        link_parser = self.add_subcommand(link_cmd, name="link")
++        link_parser.add_argument(
++            "qr",
++            help="DCBACKUP:... (Add Second Device), dcaccount:..., or dclogin:... URI",
++        )
++
+         import_parser = self.add_subcommand(import_cmd, name="import")
+         import_parser.add_argument("path", help="path to the backup file to import")
+ 
+@@ -96,6 +102,53 @@ def init_cmd(client: Client, args: Namespace) -> None:
+         sys.exit(1)
+ 
+ 
++def link_cmd(client: Client, args: Namespace) -> None:
++    """link second device (DCBACKUP:) or add account via QR/URI (dcaccount:, dclogin:)"""
++    qr = args.qr.strip()
++    rpc = client.rpc
++    accid = rpc.add_account()
++    try:
++        if qr.lower().startswith("dcbackup:"):
++            print("Connecting to existing device for transfer…")
++            rpc.receive_backup(accid, qr)
++            while True:
++                ev = rpc.get_next_event()
++                if ev.context_id != accid:
++                    continue
++                kind = ev.event.kind
++                if kind == EventType.IMEX_PROGRESS:
++                    print(f"Transfer progress: {ev.event.progress / 10:.1f}%", flush=True)
++                    if ev.event.progress == 1000:
++                        print("Second device linked successfully.")
++                        break
++                    if ev.event.progress == 0:
++                        print("ERROR: Transfer failed.")
++                        sys.exit(1)
++                elif kind == EventType.ERROR:
++                    print("ERROR:", ev.event.msg)
++        else:
++            rpc.set_config_from_qr(accid, qr)
++            rpc.configure(accid)
++            while True:
++                ev = rpc.get_next_event()
++                if ev.context_id != accid:
++                    continue
++                kind = ev.event.kind
++                if kind == EventType.CONFIGURE_PROGRESS:
++                    print(f"Configure progress: {ev.event.progress / 10:.1f}%", flush=True)
++                    if ev.event.progress == 1000:
++                        print("Account configured successfully.")
++                        break
++                    if ev.event.progress == 0:
++                        print("ERROR: Configuration failed:", ev.event.comment)
++                        sys.exit(1)
++                elif kind == EventType.ERROR:
++                    print("ERROR:", ev.event.msg)
++    except JsonRpcError as err:
++        print("ERROR: Link failed:", err)
++        sys.exit(1)
++
++
+ def import_cmd(client: Client, args: Namespace) -> None:
+     """import account from backup file"""
+     if args.account:
+diff --git a/arcanechat_tui/conversation.py b/arcanechat_tui/conversation.py
+index 75d1e45..385efdf 100644
+--- a/arcanechat_tui/conversation.py
++++ b/arcanechat_tui/conversation.py
+@@ -1,7 +1,8 @@
+-"""Conversation area widget"""
++"""Conversation area widget with touch controls for attachments and links."""
+ 
+-from datetime import datetime
+-from typing import Any, Optional, Tuple
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Callable, Optional, Tuple
+ 
+ import urwid
+ from deltachat2 import (
+@@ -12,15 +13,20 @@ from deltachat2 import (
+     SystemMessageType,
+ )
+ 
++from .attachments import detect_mime, extract_urls, human_size, make_pill_button
+ from .lazylistwaker import LazyListWalker
+ from .util import shorten_text
+ 
++OPEN_ATTACHMENT = "open_attachment"
++PREVIEW_ATTACHMENT = "preview_attachment"
++OPEN_URL = "open_url"
++
+ 
+ class DayMarker(urwid.Columns):
+     """Day marker separating messages by day"""
+ 
+     def __init__(self, timestamp: int):
+-        date = datetime.utcfromtimestamp(timestamp)  # timestamp is in local time already
++        date = datetime.fromtimestamp(timestamp, timezone.utc)  # timestamp is shifted to local already
+         date_format = "%b %d, %Y"
+         date_label = urwid.Text(("date", date.strftime(f"\n  {date_format}  ")))
+         divider = urwid.AttrMap(urwid.Divider("─", top=1, bottom=1), "date")
+@@ -30,9 +36,17 @@ class DayMarker(urwid.Columns):
+ 
+ 
+ class MessageItem(urwid.AttrMap):
+-    """A single message item"""
+-
+-    def __init__(self, msg: Any, nickbg: str) -> None:
++    """A single message item with optional touch attachment & link controls."""
++
++    def __init__(
++        self,
++        msg: Any,
++        nickbg: str,
++        on_preview: Optional[Callable[[Any], None]] = None,
++        on_open: Optional[Callable[[Any], None]] = None,
++        on_open_url: Optional[Callable[[str], None]] = None,
++    ) -> None:
++        self.msg = msg
+         sender = msg.sender
+         sent_date = datetime.fromtimestamp(msg.timestamp)
+         if (
+@@ -58,9 +72,8 @@ class MessageItem(urwid.AttrMap):
+                 quote_color = "quote"
+             lines.append((quote_color, "│ "))
+             lines.append(("quote", f"{shorten_text(msg.quote.text, 150, placeholder='[…]')}\n"))
+-        text = msg.text
+-        if msg.file_name:
+-            text = f"[{msg.file_name}]{' – ' if text else ''}{text}"
++
++        text = msg.text or ""
+         if msg.is_info:
+             lines.append(("system_msg", text))
+         else:
+@@ -68,14 +81,48 @@ class MessageItem(urwid.AttrMap):
+                 lines.append(("self_msg", text))
+             else:
+                 lines.append(text)
+-        body_wgt = urwid.Text(lines or "")
+ 
+-        cols = urwid.Columns([date_wgt, urwid.Pile([header_wgt, body_wgt])])
++        pile_items: list = [header_wgt]
++        if lines and (len(lines) > 1 or text):
++            pile_items.append(urwid.Text(lines))
++
++        file_path = getattr(msg, "file", "") or ""
++        file_name = getattr(msg, "file_name", "") or (Path(file_path).name if file_path else "")
++        if file_path or file_name:
++            mime = detect_mime(file_path, getattr(msg, "file_mime", "") or "")
++            if file_path and Path(file_path).exists():
++                size_s = human_size(Path(file_path).stat().st_size)
++            else:
++                size_s = "missing" if file_path else "no file"
++            badge = f"📎 {file_name or 'attachment'} ({size_s} · {mime})"
++            pile_items.append(urwid.Text(("attach_badge", badge)))
++            btn_row = []
++            if on_preview:
++                btn_row.append((13, make_pill_button("👁 Preview", lambda: on_preview(msg))))
++            if on_open:
++                btn_row.append((1, urwid.Text("")))
++                btn_row.append((10, make_pill_button("↗ Open", lambda: on_open(msg))))
++            if btn_row:
++                pile_items.append(urwid.Columns(btn_row, dividechars=0))
++
++        urls = extract_urls(text, limit=2)
++        if urls and on_open_url:
++            url_row = []
++            for idx, (label, url) in enumerate(urls):
++                if idx > 0:
++                    url_row.append((1, urwid.Text("")))
++                w = min(28, max(12, len(label) + 6))
++                url_row.append((w, make_pill_button(f"🌐 {label}", lambda u=url: on_open_url(u))))
++            pile_items.append(urwid.Columns(url_row, dividechars=0))
++
++        cols = urwid.Columns([date_wgt, urwid.Pile(pile_items)])
+         super().__init__(cols, None, focus_map="focused_item")
+ 
+ 
+ class ConversationWidget(urwid.ListBox):
+-    """Display a list of messages"""
++    """Display a list of messages with touch controls for attachments & URLs."""
++
++    signals = [OPEN_ATTACHMENT, PREVIEW_ATTACHMENT, OPEN_URL]
+ 
+     def __init__(self, client: Client, nickbg: str) -> None:
+         self.client = client
+@@ -93,6 +140,29 @@ class ConversationWidget(urwid.ListBox):
+         if self.chat and accid == self.chat[0] and chatid in (self.chat[1], 0):
+             self._update_conversation()
+ 
++    def scroll_page_up(self) -> None:
++        if not self.body:
++            return
++        try:
++            _w, pos = self.get_focus()
++            if pos is not None:
++                self.set_focus(max(0, pos - 6))
++        except Exception:
++            pass
++
++    def scroll_latest(self) -> None:
++        if self.body:
++            self.set_focus(len(self.body) - 1)
++
++    def _on_preview(self, msg: Any) -> None:
++        urwid.emit_signal(self, PREVIEW_ATTACHMENT, msg)
++
++    def _on_open(self, msg: Any) -> None:
++        urwid.emit_signal(self, OPEN_ATTACHMENT, msg)
++
++    def _on_open_url(self, url: str) -> None:
++        urwid.emit_signal(self, OPEN_URL, url)
++
+     def _update_conversation(self) -> None:
+         self.body.clear_cache()
+         if self.chat:
+@@ -109,9 +179,35 @@ class ConversationWidget(urwid.ListBox):
+     def _create_message_item(self, item: Tuple[int, str, int]) -> urwid.Widget:
+         if item[1] == "message":
+             self.client.rpc.markseen_msgs(item[0], [item[2]])
+-            return MessageItem(self.client.rpc.get_message(item[0], item[2]), self.nickbg)
++            return MessageItem(
++                self.client.rpc.get_message(item[0], item[2]),
++                self.nickbg,
++                on_preview=self._on_preview,
++                on_open=self._on_open,
++                on_open_url=self._on_open_url,
++            )
+         return DayMarker(item[2])
+ 
++    def keypress(self, size: tuple, key: str) -> Optional[str]:
++        if key in ("p", "P"):
++            w, _pos = self.get_focus()
++            msg = getattr(w, "msg", None)
++            if msg and (getattr(msg, "file", "") or getattr(msg, "file_name", "")):
++                self._on_preview(msg)
++                return None
++        if key in ("o", "O"):
++            w, _pos = self.get_focus()
++            msg = getattr(w, "msg", None)
++            if msg:
++                if getattr(msg, "file", ""):
++                    self._on_open(msg)
++                    return None
++                urls = extract_urls(getattr(msg, "text", "") or "", limit=1)
++                if urls:
++                    self._on_open_url(urls[0][1])
++                    return None
++        return super().keypress(size, key)
++
+ 
+ def get_sender_label(msg: Message, nickbg: str) -> urwid.Text:
+     name = shorten_text(msg.override_sender_name or msg.sender.display_name, 50)
+diff --git a/arcanechat_tui/main.py b/arcanechat_tui/main.py
+index 6217aae..619ed4c 100644
+--- a/arcanechat_tui/main.py
++++ b/arcanechat_tui/main.py
+@@ -15,6 +15,12 @@ BG_COLOR = "g11"
+ dtheme = {
+     "background": ["", "", "", FG_COLOR, BG_COLOR],
+     "status_bar": ["", "", "", "white", "g23"],
++    "toolbar": ["", "", "", "white", "g15"],
++    "btn": ["", "", "", "#df8", "g23"],
++    "btn_focus": ["", "", "", "black", "light green"],
++    "attach_badge": ["", "", "", "#6cf", BG_COLOR],
++    "modal_bg": ["", "", "", FG_COLOR, "g11"],
++    "modal_border": ["", "", "", "#6cf", "g11"],
+     "focused_item": ["", "", "", "white", "g23"],
+     "separator": ["", "", "", "g15", "g15"],
+     "date": ["", "", "", "#6f0", BG_COLOR],
+@@ -54,6 +60,8 @@ def main() -> None:
+     args = Cli().parse_args()
+     args.program_folder.mkdir(parents=True, exist_ok=True)
+     accounts_dir = args.program_folder / "accounts"
++    if accounts_dir.exists() and not (accounts_dir / "accounts.toml").exists():
++        (accounts_dir / "accounts.toml").write_text("selected_account = 0\nnext_id = 1\naccounts = []\n")
+     logging.getLogger("deltachat2.IOTransport").disabled = True
+     with IOTransport(accounts_dir=accounts_dir, stderr=subprocess.DEVNULL) as trans:
+         client = Client(Rpc(trans), hooks, create_logger(args.log, args.program_folder))

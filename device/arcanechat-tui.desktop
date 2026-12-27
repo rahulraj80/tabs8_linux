@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Delta Chat (TUI)
+Comment=Lightweight touch-friendly Delta Chat terminal client
+Exec=sakura -t "Delta Chat" -e /usr/local/bin/arcanechat
+Icon=mail-unread-symbolic
+Terminal=false
+Categories=Network;Chat;
