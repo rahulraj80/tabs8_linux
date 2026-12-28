@@ -10,10 +10,10 @@ outlines:
     esc:           { width: 88, height: 40 }
     bs:            { width: 136, height: 40 }
     tab:           { width: 112, height: 40 }
-    ctrl:          { width: 132, height: 40 }
+    ctrl:          { width: 128, height: 40 }
     ret:           { width: 172, height: 40 }
-    shift:         { width: 144, height: 40 }
-    num-toggle:    { width: 128, height: 40 }
+    shift:         { width: 132, height: 40 }
+    num-toggle:    { width: 144, height: 40 }
     pref:          { width: 80, height: 40 }
     alt:           { width: 96, height: 40 }
     spaceline:     { width: 480, height: 40 }
@@ -28,37 +28,37 @@ views:
         - "Home End PageUp PageDown Del Cut Copy Paste F1 F2 F3 F4 F5 F10 show_fn"
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab q w e r t y u i o p --edge"
-        - "Ctrl a s d f g h j k l Return"
-        - "show_upper z x c v b n m , . Up /"
-        - "show_numbers Alt space Left Down Right"
+        - "show_upper a s d f g h j k l Return"
+        - "show_numbers z x c v b n m , . Up /"
+        - "Ctrl Alt space Left Down Right"
     upper:
         - "Home End PageUp PageDown Del Cut Copy Paste F1 F2 F3 F4 F5 F10 show_fn"
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab Q W E R T Y U I O P _-edge"
-        - "Ctrl A S D F G H J K L Return"
-        - "show_upper Z X C V B N M ; : Up ?"
-        - "show_numbers Alt space Left Down Right"
+        - "show_upper A S D F G H J K L Return"
+        - "show_numbers Z X C V B N M ; : Up ?"
+        - "Ctrl Alt space Left Down Right"
     numbers:
         - "Home End PageUp PageDown Del Cut Copy Paste F1 F2 F3 F4 F5 F10 show_fn"
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab ( ) [ ] { } < > ! ? --edge"
         - "show_symbols @ # $ % & - _ + = Return"
-        - "show_upper quot-d apos-d colon-d semi-d comma-d dot-d bslash-d pipe-d $ Up slash-d"
-        - "show_letters preferences Alt space-num Left Down Right"
+        - "show_letters quot-d apos-d colon-d semi-d comma-d dot-d bslash-d pipe-d $ Up slash-d"
+        - "Ctrl preferences Alt space-num Left Down Right"
     symbols:
         - "Home End PageUp PageDown Del Cut Copy Paste F1 F2 F3 F4 F5 F10 show_fn"
         - "Esc 1 2 3 4 5 6 7 8 9 0 BackSpace"
         - "Tab ` ~ ^ * = + ( ) [ ] \\-edge"
         - "show_numbers_from_symbols ~ ` | ^ * { } [ ] Return"
-        - "show_upper lt gt colon-d semi-d ! qmark-d @ # $ Up slash-d"
-        - "show_letters preferences Alt space-num Left Down Right"
+        - "show_letters lt gt colon-d semi-d ! qmark-d @ # $ Up slash-d"
+        - "Ctrl preferences Alt space-num Left Down Right"
     fn:
         - "Home End PageUp PageDown Del Cut Copy Paste F1 F2 F3 F4 F5 F10 show_base_top"
         - "Esc F1-d F2-d F3-d F4-d F5-d F6-d F7-d F8-d F9-d F10-d BackSpace"
         - "Tab F11-d F12-d Ins-d Home-d End-d PageUp-d PageDown-d Search pipe-d tilde-d \\-edge"
-        - "Ctrl lparen rparen lbrack rbrack lbrace rbrace lt gt slash-d Return"
-        - "show_numbers_fn dash-d us-d eq-d plus-d colon-d semi-d apos-d quot-d dot-d Up qmark-d"
-        - "show_letters preferences Alt space-num Left Down Right"
+        - "show_numbers_from_symbols lparen rparen lbrack rbrack lbrace rbrace lt gt slash-d Return"
+        - "show_letters dash-d us-d eq-d plus-d colon-d semi-d apos-d quot-d dot-d Up qmark-d"
+        - "Ctrl preferences Alt space-num Left Down Right"
 
 buttons:
     Home:     { outline: "top-nav",  keysym: "Home",      label: "Hm" }
@@ -178,7 +178,7 @@ buttons:
     show_numbers_from_symbols:
         action:
             set_view: "numbers"
-        outline: "ctrl"
+        outline: "shift"
         label: "123"
     show_letters:
         action:
@@ -188,7 +188,7 @@ buttons:
     show_symbols:
         action:
             set_view: "symbols"
-        outline: "ctrl"
+        outline: "shift"
         label: "*/="
     space:
         outline: "spaceline"

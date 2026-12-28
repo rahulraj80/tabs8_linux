@@ -1,0 +1,16 @@
+--- a/src/layout.rs
++++ b/src/layout.rs
+@@ -1176,6 +1176,13 @@
+                 | Action::Erase
+             => {
+                 submission.handle_release(button_pos.into(), time);
++                if submission.is_modifier_active(crate::action::Modifier::Control) {
++                    submission.handle_drop_modifier(
++                        button_pos.into(),
++                        crate::action::Modifier::Control,
++                        time,
++                    );
++                }
+             },
+             Action::ApplyModifier(modifier) => {
+                 // FIXME: key id is unneeded with stateless locks
