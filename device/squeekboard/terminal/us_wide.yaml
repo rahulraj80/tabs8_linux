@@ -54,7 +54,7 @@ views:
     fn:
         - "Home End PageUp PageDown Del Cut Copy Paste F1 F2 F3 F4 F5 F10 show_base_top"
         - "Esc F1-d F2-d F3-d F4-d F5-d F6-d F7-d F8-d F9-d F10-d BackSpace"
-        - "Tab F11-d F12-d Ins-d Home-d End-d PageUp-d PageDown-d Del-d pipe-d tilde-d \\-edge"
+        - "Tab F11-d F12-d Ins-d Home-d End-d PageUp-d PageDown-d Search pipe-d tilde-d \\-edge"
         - "Ctrl lparen rparen lbrack rbrack lbrace rbrace lt gt slash-d Return"
         - "show_numbers_fn dash-d us-d eq-d plus-d colon-d semi-d apos-d quot-d dot-d Up qmark-d"
         - "show_letters Alt pipe tilde space Left Down Right"
@@ -67,7 +67,8 @@ buttons:
     Del:      { outline: "top-fn",   keysym: "Delete",    label: "Del" }
     Cut:      { outline: "top-edit", keysym: "XF86Cut",   icon: "edit-cut-symbolic" }
     Copy:     { outline: "top-edit", keysym: "XF86Copy",  icon: "edit-copy-symbolic" }
-    Paste:    { outline: "top-edit", keysym: "XF86Paste", icon: "edit-paste-symbolic" }
+    Paste:    { outline: "top-edit", keysym: "XF86Paste",  icon: "edit-paste-symbolic" }
+    Search:   { outline: "default",  keysym: "XF86Search", icon: "edit-find-symbolic" }
     F1:       { outline: "top-fn",  keysym: "F1",        label: "F1" }
     F2:       { outline: "top-fn",  keysym: "F2",        label: "F2" }
     F3:       { outline: "top-fn",  keysym: "F3",        label: "F3" }
